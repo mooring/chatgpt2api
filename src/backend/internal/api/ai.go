@@ -116,6 +116,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,
 				PromptTokens: meta.PromptTokens, CompletionTokens: meta.CompletionTokens,
 				ErrorCode: errCode, ErrorMessage: errMsg, ConversationID: meta.ConversationID,
+				ImageURLs: meta.ImageURLs,
 				TimingsMs: map[string]int{"upstream_ms": int(durMs)},
 			})
 		})
@@ -150,6 +151,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,
 				PromptTokens: meta.PromptTokens, CompletionTokens: meta.CompletionTokens,
 				ErrorMessage: errMsg, ConversationID: meta.ConversationID,
+				ImageURLs: meta.ImageURLs,
 				TimingsMs: map[string]int{"upstream_ms": int(durMs)},
 			})
 		})
@@ -184,6 +186,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,
 				PromptTokens: meta.PromptTokens, CompletionTokens: meta.CompletionTokens,
 				ErrorMessage: errMsg, ConversationID: meta.ConversationID,
+				ImageURLs: meta.ImageURLs,
 				TimingsMs: map[string]int{"upstream_ms": int(durMs)},
 			})
 		})
@@ -219,6 +222,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				DurationMs: durMs, CallerName: id.Name, CallerKeyID: id.ID,
 				AccountID: meta.AccountID, AccountEmail: meta.AccountEmail,
 				RequestSummary: body.Prompt, ConversationID: meta.ConversationID,
+				ImageURLs: meta.ImageURLs,
 				TimingsMs: map[string]int{"upstream_ms": int(durMs)},
 			})
 			httpx.WriteJSON(w, http.StatusOK, out)

@@ -83,6 +83,69 @@ func TestProcessAndSaveImageStoresBase64WithMatchingExtension(t *testing.T) {
 	}
 }
 
+func TestSaveConversationImagesDownloadsAndStores(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{B: 220, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/file-chat-img/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + srv.URL + `/blob/chat-img"}`))
+		case "/blob/chat-img":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBuf.Bytes())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "save-chat-image.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, err := settings.NewService(db.GORM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageSvc, err := imagestorage.NewService(dir, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upClient := chatgpt.NewClient(settingsSvc)
+	upClient.SetBaseURL(srv.URL)
+	svc := &Service{settingsSvc: settingsSvc, storageSvc: storageSvc, upstream: upClient}
+
+	assets, err := svc.SaveConversationImages(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", []string{"file-chat-img", "file-chat-img", " "}, "draw a blue dot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(assets) != 1 {
+		t.Fatalf("expected one saved asset, got %+v", assets)
+	}
+	asset := assets[0]
+	if asset.URL == "" || !strings.HasSuffix(asset.Path, ".png") || asset.MimeType != "image/png" || asset.B64JSON == "" {
+		t.Fatalf("unexpected saved conversation asset: %+v", asset)
+	}
+	savedPath := filepath.Join(dir, "images", filepath.FromSlash(asset.Path))
+	if data, err := os.ReadFile(savedPath); err != nil || !bytes.Equal(data, pngBuf.Bytes()) {
+		t.Fatalf("expected saved conversation image on disk, err=%v", err)
+	}
+	indexRaw, err := os.ReadFile(filepath.Join(dir, "image_index.json"))
+	if err != nil || !strings.Contains(string(indexRaw), asset.Path) {
+		t.Fatalf("expected image index to include conversation image, err=%v raw=%s", err, string(indexRaw))
+	}
+}
+
 func TestLoadFromDiskNormalizesInterruptedTaskContract(t *testing.T) {
 	dir := t.TempDir()
 	tasksFile := filepath.Join(dir, "image_tasks.json")

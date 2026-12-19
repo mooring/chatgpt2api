@@ -118,6 +118,84 @@ func TestChatResponsesAnthropicAndSearchWithMockUpstream(t *testing.T) {
 	}
 }
 
+func TestConversationGeneratedImagesAreSavedAndReturned(t *testing.T) {
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, `data: {"conversation_id":"conv-chat-img","message":{"id":"m-1","author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":["这是生成的图片：",{"content_type":"image_asset_pointer","asset_pointer":"file-service://file-chat-out"}]}}}`)
+		fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	defer mockUp.Close()
+
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "chat_img.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	settingsSvc, _ := settings.NewService(db.GORM)
+	proxySvc := proxy.NewService(db.GORM, settingsSvc)
+	accSvc := account.NewService(db.GORM, settingsSvc, proxySvc)
+	catSvc := catalog.NewService(settingsSvc)
+	filterSvc := filter.NewService(settingsSvc)
+	upClient := chatgpt.NewClient(settingsSvc)
+	upClient.SetBaseURL(mockUp.URL)
+	accSvc.SetUpstreamOps(upClient)
+	_, err = accSvc.ImportAccounts(context.Background(), []account.ImportInput{
+		{AccessToken: "mock-token", Email: "chat-img@example.com"},
+	}, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(settingsSvc, accSvc, catSvc, filterSvc, upClient)
+	var savedIDs []string
+	var savedPrompt string
+	svc.SetConversationImageSaver(func(ctx context.Context, acc database.UpstreamAccount, proxyURL string, fileIDs []string, prompt string) ([]string, error) {
+		savedIDs = append([]string(nil), fileIDs...)
+		savedPrompt = prompt
+		return []string{"/images/2026-12-19/chat-generated.png"}, nil
+	})
+
+	rec := httptest.NewRecorder()
+	meta, status, err := svc.HandleChatCompletions(context.Background(), rec, "gpt-5.6", []map[string]any{{"role": "user", "content": "draw a cat"}}, "", false, false)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("chat completion with image failed: status=%d err=%v", status, err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	choices, _ := payload["choices"].([]any)
+	msg, _ := choices[0].(map[string]any)["message"].(map[string]any)
+	content, _ := msg["content"].(string)
+	if !strings.Contains(content, "这是生成的图片：") || !strings.Contains(content, "![image_1](/images/2026-12-19/chat-generated.png)") {
+		t.Fatalf("expected saved image markdown in chat content, got %q", content)
+	}
+	if len(savedIDs) != 1 || savedIDs[0] != "file-chat-out" || savedPrompt != "draw a cat" {
+		t.Fatalf("unexpected saver input ids=%v prompt=%q", savedIDs, savedPrompt)
+	}
+	if len(meta.ImageURLs) != 1 || meta.ImageURLs[0] != "/images/2026-12-19/chat-generated.png" {
+		t.Fatalf("expected image URLs in meta, got %+v", meta.ImageURLs)
+	}
+
+	recStream := httptest.NewRecorder()
+	meta, status, err = svc.HandleChatCompletions(context.Background(), recStream, "gpt-5.6", []map[string]any{{"role": "user", "content": "draw a second cat"}}, "", true, false)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("streaming chat completion with image failed: status=%d err=%v", status, err)
+	}
+	if !strings.Contains(recStream.Body.String(), "![image_1](/images/2026-12-19/chat-generated.png)") || !strings.Contains(recStream.Body.String(), "data: [DONE]") {
+		t.Fatalf("expected streamed image markdown, got %s", recStream.Body.String())
+	}
+	if len(meta.ImageURLs) != 1 {
+		t.Fatalf("expected streaming image URLs in meta, got %+v", meta.ImageURLs)
+	}
+}
+
 func TestResponsesToolsAnthropicToolUseAndCacheReplay(t *testing.T) {
 	upstreamHits := 0
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

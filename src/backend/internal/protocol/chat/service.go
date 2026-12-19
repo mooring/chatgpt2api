@@ -25,6 +25,9 @@ import (
 // ImageGeneratorFunc bridges /v1/responses image_generation tool calls to imagetask.Service without circular imports.
 type ImageGeneratorFunc func(ctx context.Context, model, prompt string) (b64 string, url string, err error)
 
+// ConversationImageSaverFunc persists images returned inline by an upstream conversation turn.
+type ConversationImageSaverFunc func(ctx context.Context, acc database.UpstreamAccount, proxyURL string, fileIDs []string, prompt string) (urls []string, err error)
+
 type Service struct {
 	settingsSvc *settings.Service
 	accountSvc  *account.Service
@@ -33,6 +36,7 @@ type Service struct {
 	upstream    *chatgpt.Client
 	cache       *cache.CompletionCache
 	imageGen    ImageGeneratorFunc
+	imageSaver  ConversationImageSaverFunc
 }
 
 func NewService(
@@ -56,6 +60,10 @@ func (s *Service) SetImageGenerator(fn ImageGeneratorFunc) {
 	s.imageGen = fn
 }
 
+func (s *Service) SetConversationImageSaver(fn ConversationImageSaverFunc) {
+	s.imageSaver = fn
+}
+
 type ExecutionMeta struct {
 	AccountID        uint64
 	AccountEmail     string
@@ -64,6 +72,7 @@ type ExecutionMeta struct {
 	CompletionTokens int
 	Attempts         int
 	Switched         bool
+	ImageURLs        []string
 }
 
 func (s *Service) NormalizeMessages(rawMessages []map[string]any, systemText string) ([]chatgpt.ConversationMessage, [][]byte) {
@@ -280,10 +289,56 @@ func (s *Service) ExecuteConversation(
 		}
 		s.accountSvc.RecordOutcome(acc.ID, true, false, false, "")
 		meta.ConversationID = res.ConversationID
+		if len(res.ImageFileIDs) > 0 && s.imageSaver != nil {
+			prompt := lastUserPrompt(msgs)
+			savedURLs, saveErr := s.imageSaver(ctx, acc, proxyURL, res.ImageFileIDs, prompt)
+			if saveErr != nil && len(savedURLs) == 0 {
+				return res, meta, saveErr
+			}
+			if markdown := formatChatImagesMarkdown(savedURLs); markdown != "" {
+				meta.ImageURLs = savedURLs
+				delta := markdown
+				if strings.TrimSpace(res.Text) != "" {
+					delta = "\n\n" + markdown
+					res.Text = strings.TrimRight(res.Text, "\n") + "\n\n" + markdown
+				} else {
+					res.Text = markdown
+				}
+				if onDelta != nil {
+					if cbErr := onDelta(delta); cbErr != nil {
+						return res, meta, cbErr
+					}
+				}
+			}
+		}
 		meta.CompletionTokens = tokenizer.CountText(res.Text)
 		return res, meta, nil
 	}
 	return chatgpt.ConversationResult{}, meta, lastErr
+}
+
+func lastUserPrompt(msgs []chatgpt.ConversationMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			return msgs[i].Content
+		}
+	}
+	if len(msgs) > 0 {
+		return msgs[len(msgs)-1].Content
+	}
+	return ""
+}
+
+func formatChatImagesMarkdown(urls []string) string {
+	parts := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("![image_%d](%s)", len(parts)+1, u))
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 type cachedChatResult struct {
@@ -398,7 +453,7 @@ func (s *Service) HandleChatCompletions(
 				},
 			}
 			cr := cachedChatResult{Payload: payload, Text: res.Text, Meta: meta}
-			if cfg.ChatCompletionCache.Enabled && len(imgs) == 0 {
+			if cfg.ChatCompletionCache.Enabled && len(imgs) == 0 && len(meta.ImageURLs) == 0 {
 				s.cache.Set(cacheKey, cr, time.Duration(cfg.ChatCompletionCache.TTLSeconds)*time.Second, cfg.ChatCompletionCache.MaxEntries)
 			}
 			return cr, nil
@@ -466,7 +521,7 @@ func (s *Service) HandleChatCompletions(
 		flusher.Flush()
 	}
 
-	if cfg.ChatCompletionCache.Enabled && cfg.ChatCompletionCache.StreamCache && len(imgs) == 0 && res.Text != "" {
+	if cfg.ChatCompletionCache.Enabled && cfg.ChatCompletionCache.StreamCache && len(imgs) == 0 && len(meta.ImageURLs) == 0 && res.Text != "" {
 		s.cache.Set(cacheKey, cachedChatResult{
 			Text: res.Text,
 			Meta: meta,

@@ -141,6 +141,19 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 		}
 		return res.Assets[0].B64JSON, res.Assets[0].URL, nil
 	})
+	chatSvc.SetConversationImageSaver(func(ctx context.Context, acc database.UpstreamAccount, proxyURL string, fileIDs []string, prompt string) ([]string, error) {
+		assets, err := imgTaskSvc.SaveConversationImages(ctx, acc, proxyURL, fileIDs, prompt)
+		if err != nil {
+			return nil, err
+		}
+		urls := make([]string, 0, len(assets))
+		for _, asset := range assets {
+			if strings.TrimSpace(asset.URL) != "" {
+				urls = append(urls, asset.URL)
+			}
+		}
+		return urls, nil
+	})
 	editableSvc, err := editablefile.NewService(db.GORM, cfg.DataDir, settingsSvc, accountSvc, upstreamClient)
 	if err != nil {
 		_ = db.Close()

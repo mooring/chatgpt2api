@@ -965,6 +965,38 @@ func (s *Service) processAndSaveImage(ctx context.Context, raw []byte, size, out
 	}, nil
 }
 
+// SaveConversationImages downloads images generated during a conversation turn and stores them as Image Assets.
+func (s *Service) SaveConversationImages(ctx context.Context, acc database.UpstreamAccount, proxyURL string, fileIDs []string, prompt string) ([]ImageTaskAsset, error) {
+	seen := make(map[string]struct{}, len(fileIDs))
+	assets := make([]ImageTaskAsset, 0, len(fileIDs))
+	failures := make([]string, 0)
+	for _, rawID := range fileIDs {
+		fid := strings.TrimSpace(rawID)
+		if fid == "" {
+			continue
+		}
+		if _, ok := seen[fid]; ok {
+			continue
+		}
+		seen[fid] = struct{}{}
+		raw, _, dlErr := s.upstream.DownloadAsset(ctx, acc, proxyURL, fid)
+		if dlErr != nil {
+			failures = append(failures, fmt.Sprintf("文件 %s 下载失败：%v", fid, dlErr))
+			continue
+		}
+		asset, saveErr := s.processAndSaveImage(ctx, raw, "auto", "", prompt)
+		if saveErr != nil {
+			failures = append(failures, fmt.Sprintf("文件 %s 保存失败：%v", fid, saveErr))
+			continue
+		}
+		assets = append(assets, asset)
+	}
+	if len(assets) == 0 && len(failures) > 0 {
+		return nil, fmt.Errorf("保存对话生成图片失败：%s", strings.Join(failures, "；"))
+	}
+	return assets, nil
+}
+
 func (s *Service) generateSVG(ctx context.Context, req GenerateRequest) (SyncGenerateResult, error) {
 	if len(req.ReferenceImgs) > 0 {
 		return SyncGenerateResult{}, fmt.Errorf("%w: SVG generation does not support reference images", ErrInvalid)

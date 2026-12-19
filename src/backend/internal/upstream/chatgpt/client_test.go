@@ -308,6 +308,7 @@ func TestStreamConversationImageUsesPictureFlow(t *testing.T) {
 				t.Errorf("decode image request body: %v", err)
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"conversation_id":"conv-img","message":{"id":"m0","author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"image_asset_pointer","asset_pointer":"file-service://file-input-ref"}]}}}`)
 			fmt.Fprintln(w, `data: {"conversation_id":"conv-img","message":{"id":"m1","author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"image_asset_pointer","asset_pointer":"file-service://file-img-1"}]}}}`)
 			fmt.Fprintln(w, `data: [DONE]`)
 			return
@@ -327,9 +328,10 @@ func TestStreamConversationImageUsesPictureFlow(t *testing.T) {
 	cli := NewClient(settingsSvc)
 	cli.SetBaseURL(srv.URL)
 	res, err := cli.StreamConversation(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", ConversationRequest{
-		Model:     "gpt-image-2",
-		Messages:  []ConversationMessage{{Role: "user", Content: "draw a cat"}},
-		ImageMode: true,
+		Model:      "gpt-image-2",
+		Messages:   []ConversationMessage{{Role: "user", Content: "draw a cat"}},
+		ImageMode:  true,
+		References: []UploadedFile{{FileID: "file-input-ref"}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("image StreamConversation failed: %v", err)

@@ -897,6 +897,26 @@ func (c *Client) StreamConversation(
 		imgSeen  = map[string]struct{}{}
 		citeSeen = map[string]struct{}{}
 	)
+	inputFileIDs := make(map[string]struct{}, len(req.References))
+	for _, ref := range req.References {
+		if id := strings.TrimSpace(ref.FileID); id != "" {
+			inputFileIDs[id] = struct{}{}
+		}
+	}
+	collectImageFileID := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, input := inputFileIDs[id]; input {
+			return
+		}
+		if _, ok := imgSeen[id]; ok {
+			return
+		}
+		imgSeen[id] = struct{}{}
+		res.ImageFileIDs = append(res.ImageFileIDs, id)
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -912,17 +932,11 @@ func (c *Client) StreamConversation(
 
 		for _, m := range fileServicePtrRe.FindAllStringSubmatch(data, -1) {
 			if len(m) > 1 {
-				if _, ok := imgSeen[m[1]]; !ok {
-					imgSeen[m[1]] = struct{}{}
-					res.ImageFileIDs = append(res.ImageFileIDs, m[1])
-				}
+				collectImageFileID(m[1])
 			}
 		}
 		for _, m := range realImageFileRe.FindAllString(data, -1) {
-			if _, ok := imgSeen[m]; !ok {
-				imgSeen[m] = struct{}{}
-				res.ImageFileIDs = append(res.ImageFileIDs, m)
-			}
+			collectImageFileID(m)
 		}
 
 		var ev map[string]any
