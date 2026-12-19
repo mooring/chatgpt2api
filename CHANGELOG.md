@@ -9,6 +9,8 @@
 + [新增] `make install` 自动检测当前系统的服务管理器（systemd / OpenRC / macOS launchd），安装对应服务并启用开机自启；首次安装会生成随机 `CHATGPT2API_AUTH_KEY` 写入 `.env`，各平台安装目标会直接启动服务。
 + [优化] 图像处理与加密备份全部改为纯 Go 实现（Lanczos3/Catmull-Rom 缩放、格式转换、缩略图、SVG 校验、OpenSSL 兼容 AES-256-CBC 加密），彻底移除 Python 代码/脚本、Node 运行时图片脚本、Docker 部署与在线更新功能。
 + [修复] Linux 服务安装（`make install-openrc` / `make install-systemd` 与 `deploy/install.sh`）会幂等创建 `chatgpt2api` 系统用户和组并修正数据目录、日志目录与 `.env` 归属，创建或授权失败时直接报错；OpenRC 启动前会校验服务用户和组是否存在。
++ [修复] 每个 Upstream Account 持久化并固定使用同一个 `OAI-Device-Id`，启动时为历史空值账号补齐，会话重置重试也不再更换设备 ID。
++ [修复] 控制台操作失败时展示具体错误信息：操作抽屉显示错误明细，账号与远程导入返回逐账号/逐文件失败事件，WebDAV 同步与提示词源刷新展示每个失败项原因，日志删除错误不再被吞掉。
 
 ## 3.2.11 - 2026-11-30
 

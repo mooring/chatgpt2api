@@ -195,7 +195,8 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     trackingWindowMs: options.trackingWindowMs,
   })
 
-  async function promptRemoveImportedAbnormalAccounts(importedAccountIds: string[], errorCount: number) {
+  async function promptRemoveImportedAbnormalAccounts(importedAccountIds: string[], errors: string[]) {
+    const errorCount = errors.length
     if (
       errorCount <= 0
       || importedAccountIds.length === 0
@@ -214,9 +215,17 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
       return
     }
 
+    const detailLines = errors.slice(0, 5).map((item, index) => `${index + 1}. ${item}`)
+    const moreText = errors.length > detailLines.length
+      ? `\n... 另有 ${errors.length - detailLines.length} 条失败信息，请在任务记录中查看`
+      : ''
+    const detailText = detailLines.length
+      ? `失败原因：\n${detailLines.join('\n')}${moreText}\n\n`
+      : ''
+    const confirmationMessage = `本次导入同步失败 ${errorCount} 个。\n${detailText}后端确认其中 ${preview.abnormal} 个账号鉴权已经失效，是否直接删除？\n\n只会删除本次导入且已确认失效的账号；正常、限流、暂时检测失败和历史账号都会保留。`
     const confirmed = await confirmDialog.ask({
       title: '移除本次确认失效账号？',
-      message: `本次导入同步失败 ${errorCount} 个。\n后端确认其中 ${preview.abnormal} 个账号鉴权已经失效，是否直接删除？\n\n只会删除本次导入且已确认失效的账号；正常、限流、暂时检测失败和历史账号都会保留。`,
+      message: confirmationMessage,
       confirmText: `删除 ${preview.abnormal} 个`,
       cancelText: '先保留',
     })
@@ -227,7 +236,7 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
       const result = await accountsApi.cleanupImportedAbnormalAccounts(importedAccountIds, true)
       options.bulkProgress.appendEvents(result.events || [])
     } catch (error) {
-      options.setError('移除本次确认失效账号失败', error, false)
+      options.setError('移除本次确认失效账号失败', error)
     } finally {
       await options.loadData({ silentErrorToast: true })
     }
@@ -265,7 +274,7 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
       sessionJsonText.value = ''
     }
     if (result.errors.length > 0) {
-      await promptRemoveImportedAbnormalAccounts(result.importedAccountIds, result.errors.length)
+      await promptRemoveImportedAbnormalAccounts(result.importedAccountIds, result.errors)
     }
   }
 

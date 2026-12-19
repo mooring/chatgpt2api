@@ -63,6 +63,13 @@ export function useSettingsImageStorageRuntime(options: SettingsImageStorageRunt
     try {
       const response = await settingsApi.syncImageStorage()
       const summary = `上传 ${response.result.uploaded}，跳过 ${response.result.skipped}，失败 ${response.result.failed}`
+      for (const item of response.result.errors || []) {
+        progressRuntime.record({
+          label: item.path || '图片文件',
+          message: item.error || '同步失败',
+          tone: 'danger',
+        })
+      }
       if (response.result.failed > 0) progressRuntime.warn(summary)
       else progressRuntime.succeed(summary)
     } catch (error) {

@@ -5,6 +5,7 @@ import {
   type CPAImportJob,
   type RemoteAccountImportStarted,
 } from '@/api/accountImports'
+import { errorMessage } from '@/lib/errorMessage'
 import type { useAccountBulkProgressRuntime } from './accountBulkProgressRuntime'
 
 export interface RemoteAccountImportProgress {
@@ -153,17 +154,19 @@ export function useRemoteAccountImportTrackingRuntime(
           return
         }
         await updateProgress({ ...request, job })
-      } catch {
+      } catch (error) {
         if (revision !== remoteImportTrackingRevision) return
         consecutiveFailures += 1
         const current = options.bulkProgress.refreshProgress.value
+        const reason = errorMessage(error, '导入进度查询失败')
+        const message = `连接中断，正在重试：${reason}`
         options.bulkProgress.update({
           ...(current || {}),
           total: Math.max(0, Number(current?.total || request.total)),
           processed: Math.max(0, Number(current?.processed || 0)),
           done: false,
-          stage_label: '连接中断，正在重试',
-          status_label: '连接中断，正在重试',
+          stage_label: message,
+          status_label: message,
           tone: 'warning',
         })
       }

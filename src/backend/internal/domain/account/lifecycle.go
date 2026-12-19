@@ -10,7 +10,7 @@ import (
 )
 
 // CleanupImportedAbnormal checks target accounts for abnormal status and optionally removes them.
-func (s *Service) CleanupImportedAbnormal(targets []database.UpstreamAccount, remove bool) (abnormalCount int, removedIDs []string, events []OperationEvent) {
+func (s *Service) CleanupImportedAbnormal(targets []database.UpstreamAccount, remove bool) (abnormalCount int, removedIDs []string, events []OperationEvent, err error) {
 	groups := s.groupNameMap()
 	pgs := s.proxyGroupNameMap()
 
@@ -27,11 +27,11 @@ func (s *Service) CleanupImportedAbnormal(targets []database.UpstreamAccount, re
 	removedIDs = []string{}
 	events = []OperationEvent{}
 	if !remove || len(abnormalIDs) == 0 {
-		return abnormalCount, removedIDs, events
+		return abnormalCount, removedIDs, events, nil
 	}
 
 	if err := s.db.Where("id IN ?", abnormalIDs).Delete(&database.UpstreamAccount{}).Error; err != nil {
-		return abnormalCount, removedIDs, events
+		return abnormalCount, removedIDs, events, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for idx, a := range abnormalAccounts {
@@ -48,7 +48,7 @@ func (s *Service) CleanupImportedAbnormal(targets []database.UpstreamAccount, re
 			Message:      "导入后异常账号已删除",
 		})
 	}
-	return abnormalCount, removedIDs, events
+	return abnormalCount, removedIDs, events, nil
 }
 
 // RunBackgroundLifecycleMaintenance renews expiring Access Tokens and syncs stale accounts.

@@ -107,6 +107,10 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	proxySvc := proxy.NewService(db.GORM, settingsSvc)
 	monitorSvc.SetEgressProvider(proxySvc.ActiveEgressCounts)
 	accountSvc := account.NewService(db.GORM, settingsSvc, proxySvc)
+	if err := accountSvc.BackfillDeviceIDs(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill account device IDs: %w", err)
+	}
 	upstreamClient := chatgpt.NewClient(settingsSvc)
 	accountSvc.SetUpstreamOps(upstreamClient)
 	remoteImportSvc := remoteimport.NewService(db.GORM, accountSvc)
@@ -220,7 +224,7 @@ func (a *App) StartBackground() {
 			case <-retentionTicker.C:
 				if a.DB.TryAcquireLease("scheduler:retention_cleanup", instanceID, 25*time.Minute) {
 					_ = a.Deps.Retention.Execute(context.Background(), nil, nil, false)
-					_ = a.Deps.Account.CleanupAccounts(false, nil, nil)
+					_, _ = a.Deps.Account.CleanupAccounts(false, nil, nil)
 				}
 			case <-backupTicker.C:
 				bcfg := a.Deps.Settings.Get().Backup

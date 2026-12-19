@@ -63,6 +63,11 @@
         </div>
       </section>
 
+      <section v-if="error" class="operation-progress-error text-red-600 dark:text-red-400" role="alert" aria-live="assertive">
+        <Icon icon="lucide:circle-alert" class="h-4 w-4 shrink-0" />
+        <p class="min-w-0 break-words text-xs leading-5">{{ error }}</p>
+      </section>
+
       <section class="operation-progress-events" aria-label="任务记录">
         <div class="operation-progress-events__header">
           <p class="text-xs font-semibold text-foreground">任务记录</p>
@@ -350,6 +355,16 @@ watch(minimized, async (value) => {
   line-height: 1.2;
 }
 
+.operation-progress-error {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: 8px;
+  border-bottom: 1px solid hsl(var(--border));
+  background: hsl(0 84% 60% / 0.08);
+  padding: 10px 16px;
+}
+
 .operation-progress-events {
   display: flex;
   min-height: 7rem;
@@ -471,6 +486,7 @@ watch(minimized, async (value) => {
 @media (max-width: 640px) {
   .operation-progress-header,
   .operation-progress-summary,
+  .operation-progress-error,
   .operation-progress-events__header,
   .operation-progress-events__list {
     padding-inline: 14px;

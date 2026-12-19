@@ -86,8 +86,8 @@ export function useAccountBulkProgressRuntime() {
   const refreshProgressStatusText = computed(() => {
     const progress = refreshProgress.value
     if (bulkStopRequested.value) return '停止中'
-    if (progress?.status_label) return progress.status_label
     if (progress?.error) return '失败'
+    if (progress?.status_label) return progress.status_label
     if (progress?.done) return '已完成'
     return progress?.stage_label || '处理中'
   })

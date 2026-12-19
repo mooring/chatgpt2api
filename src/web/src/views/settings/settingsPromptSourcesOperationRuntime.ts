@@ -26,6 +26,13 @@ export function useSettingsPromptSourcesOperationRuntime(
     try {
       const result = await options.refreshSources()
       const summary = result.sync_summary
+      for (const sourceError of result.source_errors || []) {
+        progressRuntime.record({
+          label: sourceError.name || sourceError.id || '提示词源',
+          message: sourceError.error || '同步失败',
+          tone: 'danger',
+        })
+      }
       if (summary.tone === 'danger') progressRuntime.fail(summary.message, 1)
       else if (summary.tone === 'warning') progressRuntime.warn(summary.message, 1)
       else progressRuntime.succeed(summary.message, 1)

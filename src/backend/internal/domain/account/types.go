@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"chatgpt2api/internal/database"
@@ -138,6 +139,37 @@ type OperationEvent struct {
 	Status       string `json:"status"` // info | success | failed | skipped
 	Tone         string `json:"tone"`   // info | success | danger | warning
 	Message      string `json:"message"`
+}
+
+// OperationErrorEvents projects selection or admission errors into the same
+// timeline events consumed by the account operation drawer.
+func OperationErrorEvents(action string, errs []MutationError, startSequence int, at time.Time) []OperationEvent {
+	if len(errs) == 0 {
+		return []OperationEvent{}
+	}
+	ts := at.UTC().Format(time.RFC3339)
+	events := make([]OperationEvent, 0, len(errs))
+	for index, item := range errs {
+		id := strings.TrimSpace(item.ID)
+		message := strings.TrimSpace(item.Message)
+		if message == "" {
+			message = strings.TrimSpace(item.Code)
+		}
+		if message == "" {
+			message = "操作失败"
+		}
+		events = append(events, OperationEvent{
+			Sequence:     startSequence + index + 1,
+			Timestamp:    ts,
+			AccountID:    id,
+			AccountLabel: id,
+			Action:       action,
+			Status:       "failed",
+			Tone:         "danger",
+			Message:      message,
+		})
+	}
+	return events
 }
 
 type OperationSummaryItem struct {

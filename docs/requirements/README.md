@@ -29,6 +29,7 @@ requirements may move to `archive/` after links and this index are updated.
 
 ## Active requirements
 
+- [`0004-operation-error-details.md`](0004-operation-error-details.md) — concrete operation error details in account, remote import, WebDAV sync, prompt source, and log deletion flows (`pending-verification`).
 - [`0003-go-rewrite-and-binary-deployment.md`](0003-go-rewrite-and-binary-deployment.md) — Go backend rewrite, `src/` module layout, tri-database support, and binary-only deployment (`pending-verification`).
 - [`0002-account-memory-controls.md`](0002-account-memory-controls.md) — memory
   state filtering and single/batch controls (`pending-verification`).

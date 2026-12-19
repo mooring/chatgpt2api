@@ -122,7 +122,113 @@ func (s *Service) GetJob(targetID string) *ImportJob {
 		return nil
 	}
 	cp := *j
+	cp.Errors = append([]ImportJobError{}, j.Errors...)
+	cp.Events = append([]account.OperationEvent{}, j.Events...)
+	cp.SummaryItems = append([]account.OperationSummaryItem{}, j.SummaryItems...)
 	return &cp
+}
+
+func appendJobEventLocked(job *ImportJob, event account.OperationEvent) {
+	message := strings.TrimSpace(event.Message)
+	if message == "" {
+		return
+	}
+	event.Message = message
+	event.Sequence = len(job.Events) + 1
+	if strings.TrimSpace(event.Timestamp) == "" {
+		event.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+	if event.Status == "" {
+		event.Status = "info"
+	}
+	if event.Tone == "" {
+		event.Tone = "info"
+	}
+	job.Events = append(job.Events, event)
+}
+
+func appendJobFailureLocked(job *ImportJob, action, stage, name, message string) {
+	cleanMessage := strings.TrimSpace(message)
+	if cleanMessage == "" {
+		cleanMessage = "操作失败"
+	}
+	job.Errors = append(job.Errors, ImportJobError{Stage: stage, Name: name, Error: cleanMessage})
+	job.Failed++
+	job.FailedTotal++
+	appendJobEventLocked(job, account.OperationEvent{
+		Timestamp:    time.Now().UTC().Format(time.RFC3339),
+		AccountID:    strings.TrimSpace(name),
+		AccountLabel: strings.TrimSpace(name),
+		Action:       action,
+		Status:       "failed",
+		Tone:         "danger",
+		Message:      cleanMessage,
+	})
+}
+
+func finishImportJobLocked(job *ImportJob, res account.ImportResult, completed int, importErr error) {
+	job.Completed = completed
+	job.ProgressCompleted = completed
+	job.Stage = "completed"
+	job.StageLabel = "完成"
+	if importErr != nil {
+		appendJobFailureLocked(job, "import_account", "import", "", importErr.Error())
+		job.Status = "failed"
+		job.StatusLabel = "失败"
+		job.Tone = "danger"
+		job.ResultTone = "danger"
+		job.Error = importErr.Error()
+		job.ResultMessage = importErr.Error()
+		job.Terminal = true
+		job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		return
+	}
+
+	job.Added = res.Added
+	job.Skipped = res.Skipped
+	job.Synced = res.Synced
+	for _, item := range res.Errors {
+		message := strings.TrimSpace(item.Message)
+		if message == "" {
+			message = strings.TrimSpace(item.Code)
+		}
+		if message == "" {
+			message = "导入失败"
+		}
+		job.Errors = append(job.Errors, ImportJobError{Stage: "import", Name: strings.TrimSpace(item.ID), Error: message})
+		job.Failed++
+		job.FailedTotal++
+	}
+	for _, event := range res.Events {
+		appendJobEventLocked(job, event)
+	}
+
+	job.Status = "completed"
+	job.StatusLabel = "已完成"
+	job.Tone = "success"
+	job.ResultTone = "success"
+	if job.Failed > 0 {
+		if job.Added+job.Skipped == 0 {
+			job.StatusLabel = "失败"
+			job.Tone = "danger"
+			job.ResultTone = "danger"
+			if len(job.Errors) > 0 {
+				job.Error = job.Errors[0].Error
+			}
+		} else {
+			job.StatusLabel = "部分完成"
+			job.Tone = "warning"
+			job.ResultTone = "warning"
+		}
+	}
+	job.ResultMessage = fmt.Sprintf("新增 %d，跳过 %d，失败 %d", job.Added, job.Skipped, job.Failed)
+	job.SummaryItems = []account.OperationSummaryItem{
+		{Key: "added", Label: "新增", Value: job.Added},
+		{Key: "skipped", Label: "跳过", Value: job.Skipped},
+		{Key: "failed", Label: "失败", Value: job.Failed, Tone: "danger"},
+	}
+	job.Terminal = true
+	job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 }
 
 func (s *Service) ListCPAPools() ([]CPAPoolView, error) {
@@ -246,7 +352,7 @@ func (s *Service) ListCPAFiles(ctx context.Context, id string) ([]map[string]str
 		SetSuccessResult(&body).
 		Get(cfg.BaseURL + "/v0/management/auth-files")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("CPA files fetch failed: %w", err)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("CPA upstream HTTP %d", resp.StatusCode)
@@ -302,14 +408,14 @@ func (s *Service) StartCPAImport(id string, names []string, targetGroupID *strin
 				SetSuccessResult(&payload).
 				Get(cfg.BaseURL + "/v0/management/auth-files/download")
 			if reqErr != nil || resp.StatusCode >= 400 {
-				msg := "download failed"
+				msg := "下载凭据失败"
 				if reqErr != nil {
 					msg = reqErr.Error()
+				} else {
+					msg = fmt.Sprintf("下载凭据失败：HTTP %d", resp.StatusCode)
 				}
 				s.mu.Lock()
-				job.Failed++
-				job.FailedTotal++
-				job.Errors = append(job.Errors, ImportJobError{Stage: "fetch", Name: fname, Error: msg})
+				appendJobFailureLocked(job, "import_account", "fetch", fname, msg)
 				s.mu.Unlock()
 				continue
 			}
@@ -321,31 +427,9 @@ func (s *Service) StartCPAImport(id string, names []string, targetGroupID *strin
 				AccessToken: at, RefreshToken: rt, IDToken: idt, Email: em, SourceType: "codex",
 			})
 		}
-		res, _ := s.accountSvc.ImportAccounts(context.Background(), inputs, targetGroupID, false, false)
+		res, importErr := s.accountSvc.ImportAccounts(context.Background(), inputs, targetGroupID, false, false)
 		s.mu.Lock()
-		job.Added = res.Added
-		job.Skipped = res.Skipped
-		job.Synced = res.Synced
-		job.Completed = len(names)
-		job.ProgressCompleted = len(names)
-		job.Stage = "completed"
-		job.StageLabel = "完成"
-		job.Status = "completed"
-		job.StatusLabel = "已完成"
-		job.Tone = "success"
-		job.ResultTone = "success"
-		if job.Failed > 0 {
-			job.Tone = "warning"
-			job.ResultTone = "warning"
-		}
-		job.ResultMessage = fmt.Sprintf("新增 %d，跳过 %d，失败 %d", job.Added, job.Skipped, job.Failed)
-		job.SummaryItems = []account.OperationSummaryItem{
-			{Key: "added", Label: "新增", Value: job.Added},
-			{Key: "skipped", Label: "跳过", Value: job.Skipped},
-			{Key: "failed", Label: "失败", Value: job.Failed, Tone: "danger"},
-		}
-		job.Terminal = true
-		job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		finishImportJobLocked(job, res, len(names), importErr)
 		s.mu.Unlock()
 	}()
 
@@ -495,8 +579,11 @@ func (s *Service) Sub2APIGroups(ctx context.Context, id string) ([]map[string]an
 		SetHeader("Authorization", "Bearer "+token).
 		SetSuccessResult(&body).
 		Get(cfg.BaseURL + "/api/v1/admin/groups?page=1&page_size=200")
-	if err != nil || resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("Sub2API groups fetch failed")
+	if err != nil {
+		return nil, fmt.Errorf("Sub2API groups fetch failed: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("Sub2API groups fetch failed: HTTP %d", resp.StatusCode)
 	}
 	if body.Data.Items == nil {
 		return []map[string]any{}, nil
@@ -531,8 +618,11 @@ func (s *Service) Sub2APIAccounts(ctx context.Context, id string, groupOverride 
 		SetHeader("Authorization", "Bearer "+token).
 		SetSuccessResult(&body).
 		Get(u)
-	if err != nil || resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("Sub2API accounts fetch failed")
+	if err != nil {
+		return nil, fmt.Errorf("Sub2API accounts fetch failed: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("Sub2API accounts fetch failed: HTTP %d", resp.StatusCode)
 	}
 	if body.Data.Items == nil {
 		return []map[string]any{}, nil
@@ -554,8 +644,14 @@ func (s *Service) sub2apiAuthToken(ctx context.Context, cfg Sub2APIServerConfig)
 		SetBody(map[string]string{"email": cfg.Email, "password": cfg.Password}).
 		SetSuccessResult(&body).
 		Post(cfg.BaseURL + "/api/v1/auth/login")
-	if err != nil || resp.StatusCode >= 400 || body.Data.AccessToken == "" {
-		return "", fmt.Errorf("Sub2API login failed")
+	if err != nil {
+		return "", fmt.Errorf("Sub2API login failed: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("Sub2API login failed: HTTP %d", resp.StatusCode)
+	}
+	if body.Data.AccessToken == "" {
+		return "", fmt.Errorf("Sub2API login failed: missing access token")
 	}
 	return body.Data.AccessToken, nil
 }
@@ -603,6 +699,7 @@ func (s *Service) StartSub2APIImport(id string, accountIDs []string, targetGroup
 		token, err := s.sub2apiAuthToken(context.Background(), cfg)
 		if err != nil {
 			s.mu.Lock()
+			appendJobFailureLocked(job, "import_account", "auth", "", err.Error())
 			job.Status = "failed"
 			job.StatusLabel = "失败"
 			job.Tone = "danger"
@@ -628,6 +725,10 @@ func (s *Service) StartSub2APIImport(id string, accountIDs []string, targetGroup
 					for _, aid := range gb.AccountIDs {
 						accLocalGroup[strings.TrimSpace(aid)] = grp.ID
 					}
+				} else {
+					s.mu.Lock()
+					appendJobFailureLocked(job, "import_group", "group", gName, gErr.Error())
+					s.mu.Unlock()
 				}
 			}
 		}
@@ -643,10 +744,14 @@ func (s *Service) StartSub2APIImport(id string, accountIDs []string, targetGroup
 				SetSuccessResult(&detail).
 				Get(cfg.BaseURL + "/api/v1/admin/accounts/" + aid)
 			if reqErr != nil || resp.StatusCode >= 400 {
+				msg := "拉取账号失败"
+				if reqErr != nil {
+					msg = reqErr.Error()
+				} else {
+					msg = fmt.Sprintf("拉取账号失败：HTTP %d", resp.StatusCode)
+				}
 				s.mu.Lock()
-				job.Failed++
-				job.FailedTotal++
-				job.Errors = append(job.Errors, ImportJobError{Stage: "fetch", Name: aid, Error: "fetch failed"})
+				appendJobFailureLocked(job, "import_account", "fetch", aid, msg)
 				s.mu.Unlock()
 				continue
 			}
@@ -664,27 +769,9 @@ func (s *Service) StartSub2APIImport(id string, accountIDs []string, targetGroup
 		if len(accLocalGroup) > 0 {
 			effectiveTarget = nil
 		}
-		res, _ := s.accountSvc.ImportAccounts(context.Background(), inputs, effectiveTarget, false, false)
+		res, importErr := s.accountSvc.ImportAccounts(context.Background(), inputs, effectiveTarget, false, false)
 		s.mu.Lock()
-		job.Added = res.Added
-		job.Skipped = res.Skipped
-		job.Synced = res.Synced
-		job.Completed = len(accountIDs)
-		job.ProgressCompleted = len(accountIDs)
-		job.Stage = "completed"
-		job.StageLabel = "完成"
-		job.Status = "completed"
-		job.StatusLabel = "已完成"
-		job.Tone = "success"
-		job.ResultTone = "success"
-		job.ResultMessage = fmt.Sprintf("新增 %d，跳过 %d，失败 %d", job.Added, job.Skipped, job.Failed)
-		job.SummaryItems = []account.OperationSummaryItem{
-			{Key: "added", Label: "新增", Value: job.Added},
-			{Key: "skipped", Label: "跳过", Value: job.Skipped},
-			{Key: "failed", Label: "失败", Value: job.Failed, Tone: "danger"},
-		}
-		job.Terminal = true
-		job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		finishImportJobLocked(job, res, len(accountIDs), importErr)
 		s.mu.Unlock()
 	}()
 	return s.GetJob(id), nil

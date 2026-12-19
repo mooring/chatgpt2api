@@ -141,11 +141,7 @@ func (c *Client) buildHeaders(acc database.UpstreamAccount, cfg settings.Values)
 		"OAI-Client-Version":      ClientVersion,
 		"OAI-Client-Build-Number": ClientBuildNum,
 	}
-	if acc.DeviceID != "" {
-		h["OAI-Device-Id"] = acc.DeviceID
-	} else {
-		h["OAI-Device-Id"] = uuid.NewString()
-	}
+	h["OAI-Device-Id"] = deviceIDFor(acc)
 	if acc.WorkspaceID != "" {
 		h["ChatGPT-Account-Id"] = acc.WorkspaceID
 	}
@@ -162,6 +158,23 @@ func (c *Client) buildHeaders(acc database.UpstreamAccount, cfg settings.Values)
 		}
 	}
 	return h
+}
+
+func deviceIDFor(acc database.UpstreamAccount) string {
+	if id := strings.TrimSpace(acc.DeviceID); id != "" {
+		return id
+	}
+	seed := strings.TrimSpace(acc.AccountUID)
+	if seed == "" {
+		seed = strings.TrimSpace(acc.AccessTokenHash)
+	}
+	if seed == "" {
+		seed = strings.TrimSpace(acc.AccessToken)
+	}
+	if seed == "" {
+		seed = fmt.Sprintf("account-%d", acc.ID)
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("chatgpt2api-account-device:"+seed)).String()
 }
 
 func (c *Client) newReqOpts(proxyURL string, timeout time.Duration) tlsclient.Options {
@@ -745,9 +758,7 @@ func (c *Client) StreamConversation(
 		_ = resp.Body.Close()
 		retryCli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, timeout))
 		retryCli.DisableAutoReadResponse()
-		retryHeaders := copyMap(headers)
-		retryHeaders["OAI-Device-Id"] = uuid.NewString()
-		resp, err = retryCli.R().SetContext(ctx).SetHeaders(retryHeaders).SetBody(payload).Post(c.baseURL + "/conversation")
+		resp, err = retryCli.R().SetContext(ctx).SetHeaders(headers).SetBody(payload).Post(c.baseURL + "/conversation")
 		if err != nil {
 			return ConversationResult{}, err
 		}

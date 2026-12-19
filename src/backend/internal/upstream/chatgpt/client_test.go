@@ -168,14 +168,31 @@ func TestResetSessionStatusCodeRetry(t *testing.T) {
 
 	cli := NewClient(settingsSvc)
 	cli.SetBaseURL(srv.URL)
-	res, err := cli.StreamConversation(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", ConversationRequest{
+	res, err := cli.StreamConversation(context.Background(), database.UpstreamAccount{AccessToken: "tok", DeviceID: "fixed-device-id"}, "", ConversationRequest{
 		Model:    "gpt-5.6",
 		Messages: []ConversationMessage{{Role: "user", Content: "hi"}},
 	}, nil)
 	if err != nil || res.Text != "recovered" || calls != 2 {
 		t.Fatalf("expected session reset retry to recover, got calls=%d res=%+v err=%v", calls, res, err)
 	}
-	if len(deviceIDs) != 2 || deviceIDs[0] == deviceIDs[1] {
-		t.Fatalf("expected rotated OAI-Device-Id on retry, got %v", deviceIDs)
+	if len(deviceIDs) != 2 || deviceIDs[0] != "fixed-device-id" || deviceIDs[1] != "fixed-device-id" {
+		t.Fatalf("expected fixed OAI-Device-Id on retry, got %v", deviceIDs)
+	}
+}
+
+func TestBuildHeadersStableDeviceID(t *testing.T) {
+	cli := &Client{}
+	cfg := settings.DefaultValues()
+
+	acc := database.UpstreamAccount{AccessToken: "tok"}
+	first := cli.buildHeaders(acc, cfg)["OAI-Device-Id"]
+	second := cli.buildHeaders(acc, cfg)["OAI-Device-Id"]
+	if first == "" || first != second {
+		t.Fatalf("expected stable fallback OAI-Device-Id, got %q and %q", first, second)
+	}
+
+	acc.DeviceID = "persisted-device-id"
+	if got := cli.buildHeaders(acc, cfg)["OAI-Device-Id"]; got != "persisted-device-id" {
+		t.Fatalf("expected persisted OAI-Device-Id, got %q", got)
 	}
 }

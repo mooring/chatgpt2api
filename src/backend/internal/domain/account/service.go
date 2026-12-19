@@ -62,6 +62,27 @@ func (s *Service) SetUpstreamOps(ops UpstreamOps) {
 	s.opsMu.Unlock()
 }
 
+// BackfillDeviceIDs assigns a persistent device ID to accounts imported before
+// device IDs were stored. Existing non-empty values are preserved.
+func (s *Service) BackfillDeviceIDs() error {
+	var accounts []database.UpstreamAccount
+	if err := s.db.Select("id").Where("device_id = '' OR device_id IS NULL").Find(&accounts).Error; err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, acc := range accounts {
+		if err := s.db.Model(&database.UpstreamAccount{}).
+			Where("id = ? AND (device_id = '' OR device_id IS NULL)", acc.ID).
+			Updates(map[string]any{
+				"device_id":  uuid.NewString(),
+				"updated_at": now,
+			}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) getUpstreamOps() UpstreamOps {
 	s.opsMu.RLock()
 	defer s.opsMu.RUnlock()
@@ -588,6 +609,24 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 	var touched []database.UpstreamAccount
 	seq := 0
 	now := time.Now().UTC()
+	appendFailure := func(action, accountID, label, code, message string) {
+		cleanMessage := strings.TrimSpace(message)
+		if cleanMessage == "" {
+			cleanMessage = "操作失败"
+		}
+		res.Errors = append(res.Errors, MutationError{ID: accountID, Code: code, Message: cleanMessage})
+		seq++
+		res.Events = append(res.Events, OperationEvent{
+			Sequence:     seq,
+			Timestamp:    time.Now().UTC().Format(time.RFC3339),
+			AccountID:    accountID,
+			AccountLabel: label,
+			Action:       action,
+			Status:       "failed",
+			Tone:         "danger",
+			Message:      cleanMessage,
+		})
+	}
 
 	for _, in := range inputs {
 		at := strings.TrimSpace(in.AccessToken)
@@ -619,11 +658,15 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 
 		existing, err := s.FindByAccessToken(at)
 		if err != nil {
-			res.Errors = append(res.Errors, MutationError{Code: "db_error", Message: err.Error()})
+			appendFailure("import_account", "", email, "db_error", err.Error())
 			continue
 		}
 		if existing != nil {
 			changed := false
+			if strings.TrimSpace(existing.DeviceID) == "" {
+				existing.DeviceID = uuid.NewString()
+				changed = true
+			}
 			if in.RefreshToken != "" && existing.RefreshToken != in.RefreshToken {
 				existing.RefreshToken = in.RefreshToken
 				existing.RefreshTokenInvalid = false
@@ -639,9 +682,12 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 			}
 			if changed {
 				existing.UpdatedAt = now
-				_ = s.db.Save(existing).Error
-				res.UpdatedIDs = append(res.UpdatedIDs, formatAccountID(existing.ID))
-				touched = append(touched, *existing)
+				if err := s.db.Save(existing).Error; err != nil {
+					appendFailure("import_account", formatAccountID(existing.ID), email, "update_failed", err.Error())
+				} else {
+					res.UpdatedIDs = append(res.UpdatedIDs, formatAccountID(existing.ID))
+					touched = append(touched, *existing)
+				}
 			} else {
 				res.Skipped++
 			}
@@ -674,6 +720,7 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 			AccessTokenHash: AccessTokenDigest(at),
 			RefreshToken:    strings.TrimSpace(in.RefreshToken),
 			IDToken:         strings.TrimSpace(in.IDToken),
+			DeviceID:        uuid.NewString(),
 			Enabled:         enabled,
 			Status:          status,
 			TokenExpiresAt:  claims.ExpiresAt,
@@ -687,7 +734,7 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 			UpdatedAt:       now,
 		}
 		if err := s.db.Create(&acc).Error; err != nil {
-			res.Errors = append(res.Errors, MutationError{Code: "create_failed", Message: err.Error()})
+			appendFailure("import_account", "", email, "create_failed", err.Error())
 			continue
 		}
 		res.Added++
@@ -710,6 +757,14 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 		for i := range touched {
 			if err := s.syncOne(ctx, &touched[i]); err == nil {
 				res.Synced++
+			} else {
+				appendFailure(
+					"sync_account",
+					formatAccountID(touched[i].ID),
+					touched[i].Email,
+					"sync_failed",
+					err.Error(),
+				)
 			}
 		}
 	}
@@ -724,15 +779,23 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 
 	res.StatusLabel = "已完成"
 	res.Tone = "success"
-	if len(res.Errors) > 0 {
-		res.StatusLabel = "部分完成"
-		res.Tone = "warning"
-	}
 	res.Message = fmt.Sprintf("新增 %d，跳过 %d，同步 %d", res.Added, res.Skipped, res.Synced)
 	res.SummaryItems = []OperationSummaryItem{
 		{Key: "added", Label: "新增", Value: res.Added},
 		{Key: "skipped", Label: "跳过", Value: res.Skipped},
 		{Key: "synced", Label: "已同步", Value: res.Synced},
+	}
+	if len(res.Errors) > 0 {
+		res.StatusLabel = "部分完成"
+		res.Tone = "warning"
+		if res.Added+res.Skipped+res.Synced == 0 {
+			res.StatusLabel = "失败"
+			res.Tone = "danger"
+		}
+		res.Message = fmt.Sprintf("新增 %d，跳过 %d，同步 %d，失败 %d", res.Added, res.Skipped, res.Synced, len(res.Errors))
+		res.SummaryItems = append(res.SummaryItems, OperationSummaryItem{
+			Key: "failed", Label: "失败", Value: len(res.Errors), Tone: "danger",
+		})
 	}
 	return res, nil
 }
@@ -892,26 +955,64 @@ func (s *Service) GetProgress(progressID string) (*OperationProgress, bool) {
 	return &cp, true
 }
 
-func (s *Service) DeleteAsync(targets []database.UpstreamAccount) (string, []string) {
+func mutationErrorSummary(errs []MutationError) string {
+	parts := make([]string, 0, len(errs))
+	for _, item := range errs {
+		message := strings.TrimSpace(item.Message)
+		if message == "" {
+			message = strings.TrimSpace(item.Code)
+		}
+		if message == "" {
+			continue
+		}
+		if id := strings.TrimSpace(item.ID); id != "" {
+			parts = append(parts, id+": "+message)
+		} else {
+			parts = append(parts, message)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (s *Service) DeleteAsync(targets []database.UpstreamAccount, admissionErrors ...MutationError) (string, []string) {
 	ids := make([]string, 0, len(targets))
 	uintIDs := make([]uint64, 0, len(targets))
 	for _, t := range targets {
 		ids = append(ids, formatAccountID(t.ID))
 		uintIDs = append(uintIDs, t.ID)
 	}
-	pid, p := s.registerProgress(len(targets), "delete_accounts", "删除账号")
+	total := len(targets) + len(admissionErrors)
+	pid, p := s.registerProgress(total, "delete_accounts", "删除账号")
+	p.Processed = len(admissionErrors)
 	go func() {
 		now := time.Now().UTC()
 		removed := 0
 		removedIDs := []string{}
-		events := []OperationEvent{}
+		errs := append([]MutationError{}, admissionErrors...)
+		events := OperationErrorEvents("delete_account", admissionErrors, 0, now)
+		var operationErr error
 		if len(uintIDs) > 0 {
-			if err := s.db.Where("id IN ?", uintIDs).Delete(&database.UpstreamAccount{}).Error; err == nil {
+			if err := s.db.Where("id IN ?", uintIDs).Delete(&database.UpstreamAccount{}).Error; err != nil {
+				operationErr = err
+				errs = append(errs, MutationError{Code: "delete_failed", Message: err.Error()})
+				for _, t := range targets {
+					events = append(events, OperationEvent{
+						Sequence:     len(events) + 1,
+						Timestamp:    now.Format(time.RFC3339),
+						AccountID:    formatAccountID(t.ID),
+						AccountLabel: t.Email,
+						Action:       "delete_account",
+						Status:       "failed",
+						Tone:         "danger",
+						Message:      err.Error(),
+					})
+				}
+			} else {
 				removed = len(uintIDs)
 				removedIDs = ids
-				for i, t := range targets {
+				for _, t := range targets {
 					events = append(events, OperationEvent{
-						Sequence:     i + 1,
+						Sequence:     len(events) + 1,
 						Timestamp:    now.Format(time.RFC3339),
 						AccountID:    formatAccountID(t.ID),
 						AccountLabel: t.Email,
@@ -923,21 +1024,49 @@ func (s *Service) DeleteAsync(targets []database.UpstreamAccount) (string, []str
 				}
 			}
 		}
+		statusLabel, tone := "已完成", "success"
+		message := fmt.Sprintf("已删除 %d 个账号", removed)
+		if operationErr != nil || (len(errs) > 0 && removed == 0) {
+			statusLabel, tone = "失败", "danger"
+		} else if len(errs) > 0 {
+			statusLabel, tone = "部分完成", "warning"
+		}
+		if len(errs) > 0 {
+			message = fmt.Sprintf("已删除 %d 个账号，失败 %d 个", removed, len(errs))
+		}
+		if operationErr != nil {
+			message = fmt.Sprintf("删除账号失败：%s", operationErr.Error())
+		}
+		var errorText *string
+		if operationErr != nil || (len(errs) > 0 && removed == 0) {
+			summary := mutationErrorSummary(errs)
+			if summary == "" && operationErr != nil {
+				summary = operationErr.Error()
+			}
+			if summary != "" {
+				errorText = &summary
+			}
+		}
+		summaryItems := []OperationSummaryItem{{Key: "removed", Label: "已删除", Value: removed}}
+		if len(errs) > 0 {
+			summaryItems = append(summaryItems, OperationSummaryItem{Key: "failed", Label: "失败", Value: len(errs), Tone: "danger"})
+		}
 		s.progMu.Lock()
-		p.Processed = len(targets)
+		p.Processed = total
 		p.Done = true
 		p.Stage = "completed"
 		p.StageLabel = "完成"
-		p.StatusLabel = "已完成"
-		p.Tone = "success"
-		p.Message = fmt.Sprintf("已删除 %d 个账号", removed)
+		p.StatusLabel = statusLabel
+		p.Tone = tone
+		p.Error = errorText
+		p.Message = message
 		p.Events = events
-		p.SummaryItems = []OperationSummaryItem{{Key: "removed", Label: "已删除", Value: removed}}
+		p.SummaryItems = summaryItems
 		p.Result = map[string]any{
 			"removed":     removed,
 			"updated_ids": []string{},
 			"removed_ids": removedIDs,
-			"errors":      []MutationError{},
+			"errors":      errs,
 			"events":      events,
 			"items":       []AccountRow{},
 		}
@@ -947,7 +1076,7 @@ func (s *Service) DeleteAsync(targets []database.UpstreamAccount) (string, []str
 	return pid, ids
 }
 
-func (s *Service) BatchUpdateAsync(targets []database.UpstreamAccount, statusStr string) (string, []string) {
+func (s *Service) BatchUpdateAsync(targets []database.UpstreamAccount, statusStr string, admissionErrors ...MutationError) (string, []string) {
 	ids := make([]string, 0, len(targets))
 	uintIDs := make([]uint64, 0, len(targets))
 	for _, t := range targets {
@@ -956,7 +1085,9 @@ func (s *Service) BatchUpdateAsync(targets []database.UpstreamAccount, statusStr
 	}
 	internalStatus := normalizeStatusToInternal(statusStr)
 	enabled := internalStatus != "disabled"
-	pid, p := s.registerProgress(len(targets), "save_accounts", "更新账号状态")
+	total := len(targets) + len(admissionErrors)
+	pid, p := s.registerProgress(total, "save_accounts", "更新账号状态")
+	p.Processed = len(admissionErrors)
 
 	go func() {
 		now := time.Now().UTC()
@@ -971,40 +1102,85 @@ func (s *Service) BatchUpdateAsync(targets []database.UpstreamAccount, statusStr
 			updates["last_error"] = ""
 		}
 		updated := 0
+		errs := append([]MutationError{}, admissionErrors...)
+		events := OperationErrorEvents("batch_update", admissionErrors, 0, now)
+		var operationErr error
 		if len(uintIDs) > 0 {
-			if err := s.db.Model(&database.UpstreamAccount{}).Where("id IN ?", uintIDs).Updates(updates).Error; err == nil {
+			if err := s.db.Model(&database.UpstreamAccount{}).Where("id IN ?", uintIDs).Updates(updates).Error; err != nil {
+				operationErr = err
+				errs = append(errs, MutationError{Code: "update_failed", Message: err.Error()})
+				for _, t := range targets {
+					events = append(events, OperationEvent{
+						Sequence:     len(events) + 1,
+						Timestamp:    now.Format(time.RFC3339),
+						AccountID:    formatAccountID(t.ID),
+						AccountLabel: t.Email,
+						Action:       "batch_update",
+						Status:       "failed",
+						Tone:         "danger",
+						Message:      err.Error(),
+					})
+				}
+			} else {
 				updated = len(uintIDs)
+				for _, t := range targets {
+					events = append(events, OperationEvent{
+						Sequence:     len(events) + 1,
+						Timestamp:    now.Format(time.RFC3339),
+						AccountID:    formatAccountID(t.ID),
+						AccountLabel: t.Email,
+						Action:       "batch_update",
+						Status:       "success",
+						Tone:         "success",
+						Message:      "状态已更新为 " + statusStr,
+					})
+				}
 			}
 		}
-		events := make([]OperationEvent, 0, len(targets))
-		for i, t := range targets {
-			events = append(events, OperationEvent{
-				Sequence:     i + 1,
-				Timestamp:    now.Format(time.RFC3339),
-				AccountID:    formatAccountID(t.ID),
-				AccountLabel: t.Email,
-				Action:       "batch_update",
-				Status:       "success",
-				Tone:         "success",
-				Message:      "状态已更新为 " + statusStr,
-			})
+		statusLabel, tone := "已完成", "success"
+		message := fmt.Sprintf("已更新 %d 个账号", updated)
+		if operationErr != nil || (len(errs) > 0 && updated == 0) {
+			statusLabel, tone = "失败", "danger"
+		} else if len(errs) > 0 {
+			statusLabel, tone = "部分完成", "warning"
+		}
+		if len(errs) > 0 {
+			message = fmt.Sprintf("已更新 %d 个账号，失败 %d 个", updated, len(errs))
+		}
+		if operationErr != nil {
+			message = fmt.Sprintf("更新账号状态失败：%s", operationErr.Error())
+		}
+		var errorText *string
+		if operationErr != nil || (len(errs) > 0 && updated == 0) {
+			summary := mutationErrorSummary(errs)
+			if summary == "" && operationErr != nil {
+				summary = operationErr.Error()
+			}
+			if summary != "" {
+				errorText = &summary
+			}
+		}
+		summaryItems := []OperationSummaryItem{{Key: "updated", Label: "已更新", Value: updated}}
+		if len(errs) > 0 {
+			summaryItems = append(summaryItems, OperationSummaryItem{Key: "failed", Label: "失败", Value: len(errs), Tone: "danger"})
 		}
 		s.progMu.Lock()
-		p.Processed = len(targets)
+		p.Processed = total
 		p.Done = true
 		p.Stage = "completed"
 		p.StageLabel = "完成"
-		p.StatusLabel = "已完成"
-		p.Tone = "success"
-		p.Message = fmt.Sprintf("已更新 %d 个账号", updated)
+		p.StatusLabel = statusLabel
+		p.Tone = tone
+		p.Error = errorText
+		p.Message = message
 		p.Events = events
-		p.SummaryItems = []OperationSummaryItem{{Key: "updated", Label: "已更新", Value: updated}}
+		p.SummaryItems = summaryItems
 		p.Result = map[string]any{
 			"updated":     updated,
 			"removed":     0,
 			"updated_ids": ids,
 			"removed_ids": []string{},
-			"errors":      []MutationError{},
+			"errors":      errs,
 			"events":      events,
 			"items":       []AccountRow{},
 		}
@@ -1014,12 +1190,14 @@ func (s *Service) BatchUpdateAsync(targets []database.UpstreamAccount, statusStr
 	return pid, ids
 }
 
-func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount) (string, []string) {
+func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount, admissionErrors ...MutationError) (string, []string) {
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {
 		ids = append(ids, formatAccountID(t.ID))
 	}
-	pid, p := s.registerProgress(len(targets), "running", "刷新 Access Token")
+	total := len(targets) + len(admissionErrors)
+	pid, p := s.registerProgress(total, "running", "刷新 Access Token")
+	p.Processed = len(admissionErrors)
 	conc := s.settingsSvc.Get().AccountProcessingConcurrency
 	if conc < 1 {
 		conc = 10
@@ -1031,8 +1209,8 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount) (s
 		var mu sync.Mutex
 		refreshed, skipped := 0, 0
 		updatedIDs := []string{}
-		errs := []MutationError{}
-		events := []OperationEvent{}
+		errs := append([]MutationError{}, admissionErrors...)
+		events := OperationErrorEvents("refresh_access_token", admissionErrors, 0, time.Now().UTC())
 		updatedAccounts := []database.UpstreamAccount{}
 
 		for _, acc := range targets {
@@ -1122,7 +1300,17 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount) (s
 		}
 		tone, label := "success", "已完成"
 		if len(errs) > 0 {
-			tone, label = "warning", "部分完成"
+			if refreshed+skipped == 0 {
+				tone, label = "danger", "失败"
+			} else {
+				tone, label = "warning", "部分完成"
+			}
+		}
+		var errorText *string
+		if len(errs) > 0 && refreshed+skipped == 0 {
+			if summary := mutationErrorSummary(errs); summary != "" {
+				errorText = &summary
+			}
 		}
 		s.progMu.Lock()
 		p.Done = true
@@ -1130,6 +1318,8 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount) (s
 		p.StageLabel = "完成"
 		p.StatusLabel = label
 		p.Tone = tone
+		p.Error = errorText
+		p.Processed = total
 		p.Message = fmt.Sprintf("成功刷新 %d，跳过 %d，失败 %d", refreshed, skipped, len(errs))
 		p.Events = events
 		p.SummaryItems = []OperationSummaryItem{
@@ -1152,12 +1342,14 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount) (s
 	return pid, ids
 }
 
-func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool) (string, []string) {
+func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool, admissionErrors ...MutationError) (string, []string) {
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {
 		ids = append(ids, formatAccountID(t.ID))
 	}
-	pid, p := s.registerProgress(len(targets), "running", "同步账号与额度")
+	total := len(targets) + len(admissionErrors)
+	pid, p := s.registerProgress(total, "running", "同步账号与额度")
+	p.Processed = len(admissionErrors)
 	conc := s.settingsSvc.Get().AccountProcessingConcurrency
 	if conc < 1 {
 		conc = 10
@@ -1169,8 +1361,8 @@ func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool
 		var mu sync.Mutex
 		synced, skipped := 0, 0
 		updatedIDs := []string{}
-		errs := []MutationError{}
-		events := []OperationEvent{}
+		errs := append([]MutationError{}, admissionErrors...)
+		events := OperationErrorEvents("sync_account", admissionErrors, 0, time.Now().UTC())
 		updatedAccounts := []database.UpstreamAccount{}
 
 		for _, acc := range targets {
@@ -1214,7 +1406,17 @@ func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool
 		}
 		tone, label := "success", "已完成"
 		if len(errs) > 0 {
-			tone, label = "warning", "部分完成"
+			if synced == 0 {
+				tone, label = "danger", "失败"
+			} else {
+				tone, label = "warning", "部分完成"
+			}
+		}
+		var errorText *string
+		if len(errs) > 0 && synced == 0 {
+			if summary := mutationErrorSummary(errs); summary != "" {
+				errorText = &summary
+			}
 		}
 		result := map[string]any{
 			"skipped":     skipped,
@@ -1235,6 +1437,8 @@ func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool
 		p.StageLabel = "完成"
 		p.StatusLabel = label
 		p.Tone = tone
+		p.Error = errorText
+		p.Processed = total
 		p.Message = fmt.Sprintf("同步完成 %d，失败 %d", synced, len(errs))
 		p.Events = events
 		p.SummaryItems = []OperationSummaryItem{
@@ -1316,12 +1520,14 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 	return s.db.Save(acc).Error
 }
 
-func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action string) (string, []string) {
+func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action string, admissionErrors ...MutationError) (string, []string) {
 	ids := make([]string, 0, len(targets))
 	for _, t := range targets {
 		ids = append(ids, formatAccountID(t.ID))
 	}
-	pid, p := s.registerProgress(len(targets), "running", "执行账号记忆操作")
+	total := len(targets) + len(admissionErrors)
+	pid, p := s.registerProgress(total, "running", "执行账号记忆操作")
+	p.Processed = len(admissionErrors)
 	conc := s.settingsSvc.Get().AccountProcessingConcurrency
 	if conc < 1 {
 		conc = 10
@@ -1333,8 +1539,8 @@ func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action s
 		var mu sync.Mutex
 		confirmed, pending, skipped := 0, 0, 0
 		updatedIDs := []string{}
-		errs := []MutationError{}
-		events := []OperationEvent{}
+		errs := append([]MutationError{}, admissionErrors...)
+		events := OperationErrorEvents("memory_"+action, admissionErrors, 0, time.Now().UTC())
 		updatedAccounts := []database.UpstreamAccount{}
 
 		for _, acc := range targets {
@@ -1433,7 +1639,17 @@ func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action s
 		}
 		tone, label := "success", "已完成"
 		if len(errs) > 0 {
-			tone, label = "warning", "部分完成"
+			if confirmed+pending == 0 {
+				tone, label = "danger", "失败"
+			} else {
+				tone, label = "warning", "部分完成"
+			}
+		}
+		var errorText *string
+		if len(errs) > 0 && confirmed+pending == 0 {
+			if summary := mutationErrorSummary(errs); summary != "" {
+				errorText = &summary
+			}
 		}
 		s.progMu.Lock()
 		p.Done = true
@@ -1441,6 +1657,8 @@ func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action s
 		p.StageLabel = "完成"
 		p.StatusLabel = label
 		p.Tone = tone
+		p.Error = errorText
+		p.Processed = total
 		p.Message = fmt.Sprintf("确认 %d，待验证 %d，失败 %d", confirmed, pending, len(errs))
 		p.Events = events
 		p.SummaryItems = []OperationSummaryItem{
@@ -1906,7 +2124,7 @@ func (s *Service) DashboardSummary() map[string]any {
 	}
 }
 
-func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited *bool) map[string]any {
+func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited *bool) (map[string]any, error) {
 	cfg := s.settingsSvc.Get()
 	rmInvalid := cfg.AutoRemoveInvalidAccounts
 	if removeInvalid != nil {
@@ -1918,7 +2136,9 @@ func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited 
 	}
 
 	var all []database.UpstreamAccount
-	_ = s.db.Find(&all).Error
+	if err := s.db.Find(&all).Error; err != nil {
+		return nil, err
+	}
 	groups := s.groupNameMap()
 	pgs := s.proxyGroupNameMap()
 
@@ -1934,7 +2154,9 @@ func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited 
 	toRemove := append(append([]uint64{}, invalidIDs...), limitedIDs...)
 	sort.Slice(toRemove, func(i, j int) bool { return toRemove[i] < toRemove[j] })
 	if !dryRun && len(toRemove) > 0 {
-		_ = s.db.Where("id IN ?", toRemove).Delete(&database.UpstreamAccount{}).Error
+		if err := s.db.Where("id IN ?", toRemove).Delete(&database.UpstreamAccount{}).Error; err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{
 		"dry_run":                           dryRun,
@@ -1943,5 +2165,5 @@ func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited 
 		"total_removed":                     len(toRemove),
 		"auto_remove_invalid_accounts":      rmInvalid,
 		"auto_remove_rate_limited_accounts": rmLimited,
-	}
+	}, nil
 }

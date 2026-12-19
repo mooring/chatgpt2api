@@ -17,10 +17,16 @@ export interface ImageStorageTestResult {
   error?: string | null
 }
 
+export interface ImageStorageSyncError {
+  path: string
+  error: string
+}
+
 export interface ImageStorageSyncResult {
   uploaded: number
   skipped: number
   failed: number
+  errors?: ImageStorageSyncError[]
 }
 
 export interface RetentionCleanupRequest {

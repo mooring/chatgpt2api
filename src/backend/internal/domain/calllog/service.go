@@ -578,12 +578,15 @@ func (s *Service) GetDetail(callID string) (map[string]any, error) {
 	return out, nil
 }
 
-func (s *Service) Delete(ids []string) int64 {
+func (s *Service) Delete(ids []string) (int64, error) {
 	if len(ids) == 0 {
-		return 0
+		return 0, nil
 	}
 	res := s.db.Where("call_id IN ?", ids).Delete(&database.CallRecord{})
-	return res.RowsAffected
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	return res.RowsAffected, nil
 }
 
 func (s *Service) RetentionCleanup(overrideHours *int, dryRun bool) map[string]any {

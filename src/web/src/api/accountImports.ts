@@ -38,7 +38,7 @@ export interface CPAImportJob {
   synced: number
   failed: number
   failed_total: number
-  errors: Array<{ stage: 'fetch' | 'sync'; name: string; error: string }>
+  errors: Array<{ stage: 'fetch' | 'import' | 'group' | 'auth' | 'sync'; name: string; error: string }>
   events?: AccountOperationEvent[]
 }
 

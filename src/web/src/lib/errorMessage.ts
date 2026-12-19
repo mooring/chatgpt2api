@@ -23,23 +23,35 @@ function normalizeGenericServerError(message: string, status?: number) {
   return raw
 }
 
+function itemErrorMessage(item: unknown): string {
+  if (typeof item === 'string') return cleanString(item)
+  if (!item || typeof item !== 'object') return ''
+  const value = item as Record<string, unknown>
+  const message = cleanString(value.msg || value.message || value.error)
+  if (!message) return ''
+  const scope = cleanString(value.id || value.name)
+  const code = cleanString(value.code)
+  const loc = Array.isArray(value.loc)
+    ? value.loc.map((part) => cleanString(part)).filter(Boolean).join('.')
+    : cleanString(value.loc)
+  const prefix = loc || scope
+  if (prefix && code) return `${prefix} (${code}): ${message}`
+  if (prefix) return `${prefix}: ${message}`
+  if (code) return `${code}: ${message}`
+  return message
+}
+
 function detailListMessage(items: unknown[], status?: number): string {
   return items
-    .map((item) => {
-      if (typeof item === 'string') return cleanString(item)
-      if (!item || typeof item !== 'object') return ''
-      const value = item as Record<string, unknown>
-      const message = cleanString(value.msg || value.message)
-      if (!message) return ''
-      const loc = Array.isArray(value.loc)
-        ? value.loc.map((part) => cleanString(part)).filter(Boolean).join('.')
-        : cleanString(value.loc)
-      return loc ? `${loc}: ${message}` : message
-    })
+    .map(itemErrorMessage)
     .filter(Boolean)
     .slice(0, 3)
     .map((message) => normalizeGenericServerError(message, status))
     .join('; ')
+}
+
+function errorListMessage(items: unknown, status?: number): string {
+  return Array.isArray(items) ? detailListMessage(items, status) : ''
 }
 
 function objectMessage(value: Record<string, unknown>, status?: number): string {
@@ -48,16 +60,26 @@ function objectMessage(value: Record<string, unknown>, status?: number): string 
   if (Array.isArray(detail)) return detailListMessage(detail, status)
   if (detail && typeof detail === 'object') {
     const nested = detail as Record<string, unknown>
-    if (typeof nested.error === 'string') return normalizeGenericServerError(nested.error, status)
-    if (typeof nested.message === 'string') return normalizeGenericServerError(nested.message, status)
+    const base = typeof nested.error === 'string'
+      ? nested.error
+      : typeof nested.message === 'string' ? nested.message : ''
+    const details = errorListMessage(nested.errors, status)
+    if (base && details) return `${normalizeGenericServerError(base, status)}: ${details}`
+    if (base) return normalizeGenericServerError(base, status)
+    if (details) return details
   }
 
   const error = value.error
-  if (typeof error === 'string') return normalizeGenericServerError(error, status)
+  const topErrors = errorListMessage(value.errors, status)
+  if (typeof error === 'string') {
+    const base = normalizeGenericServerError(error, status)
+    return topErrors ? `${base}: ${topErrors}` : base
+  }
   if (error && typeof error === 'object') {
     const nested = error as Record<string, unknown>
     if (typeof nested.message === 'string') return normalizeGenericServerError(nested.message, status)
   }
+  if (topErrors) return topErrors
 
   if (typeof value.message === 'string') return normalizeGenericServerError(value.message, status)
   return ''

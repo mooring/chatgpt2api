@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -123,7 +124,12 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 				AutoRemoveRateLimited *bool `json:"auto_remove_rate_limited_accounts"`
 			}
 			_ = httpx.DecodeJSON(r, &body, 1<<20)
-			httpx.WriteJSON(w, http.StatusOK, d.Account.CleanupAccounts(true, body.AutoRemoveInvalid, body.AutoRemoveRateLimited))
+			res, err := d.Account.CleanupAccounts(true, body.AutoRemoveInvalid, body.AutoRemoveRateLimited)
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, res)
 		})
 		r.Post("/api/settings/account-cleanup/run", func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
@@ -131,7 +137,12 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 				AutoRemoveRateLimited *bool `json:"auto_remove_rate_limited_accounts"`
 			}
 			_ = httpx.DecodeJSON(r, &body, 1<<20)
-			httpx.WriteJSON(w, http.StatusOK, d.Account.CleanupAccounts(false, body.AutoRemoveInvalid, body.AutoRemoveRateLimited))
+			res, err := d.Account.CleanupAccounts(false, body.AutoRemoveInvalid, body.AutoRemoveRateLimited)
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, res)
 		})
 
 		// Dashboard
@@ -172,7 +183,12 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 				IDs []string `json:"ids"`
 			}
 			_ = httpx.DecodeJSON(r, &body, 4<<20)
-			httpx.WriteJSON(w, http.StatusOK, map[string]any{"removed": d.CallLog.Delete(body.IDs)})
+			removed, err := d.CallLog.Delete(body.IDs)
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("删除日志失败：%s", err.Error()))
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"removed": removed})
 		})
 
 		// Monitor

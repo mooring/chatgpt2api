@@ -2,9 +2,11 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -392,10 +394,10 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				httpx.WriteError(w, http.StatusBadRequest, "未指定要删除的账号")
 				return
 			}
-			pid, targetIDs := d.Account.DeleteAsync(targets)
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
+			pid, targetIDs := d.Account.DeleteAsync(targets, errs...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{
 				"progress_id": pid,
 				"target_ids":  targetIDs,
@@ -421,7 +423,16 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
-			abnormalCnt, removedIDs, events := d.Account.CleanupImportedAbnormal(targets, body.Remove)
+			abnormalCnt, removedIDs, events, cleanupErr := d.Account.CleanupImportedAbnormal(targets, body.Remove)
+			if cleanupErr != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, cleanupErr.Error())
+				return
+			}
+			admissionEvents := account.OperationErrorEvents("delete_account", errs, 0, time.Now().UTC())
+			for index := range events {
+				events[index].Sequence = len(admissionEvents) + index + 1
+			}
+			events = append(admissionEvents, events...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{
 				"checked":     len(targets),
 				"abnormal":    abnormalCnt,
@@ -442,14 +453,14 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 			}
 			_ = httpx.DecodeJSON(r, &body, 4<<20)
 			targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, false)
-			if len(targets) == 0 {
+			if len(targets) == 0 && len(errs) == 0 {
 				httpx.WriteError(w, http.StatusBadRequest, "未选择任何账号")
 				return
 			}
-			pid, ids := d.Account.RefreshAccessTokenAsync(targets)
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
+			pid, ids := d.Account.RefreshAccessTokenAsync(targets, errs...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 		})
 
@@ -471,14 +482,14 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				return
 			}
 			targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, false)
-			if len(targets) == 0 {
+			if len(targets) == 0 && len(errs) == 0 {
 				httpx.WriteError(w, http.StatusBadRequest, "未选择任何账号")
 				return
 			}
-			pid, ids := d.Account.ManageMemoryAsync(targets, body.Action)
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
+			pid, ids := d.Account.ManageMemoryAsync(targets, body.Action, errs...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 		})
 
@@ -491,10 +502,10 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				}
 				_ = httpx.DecodeJSON(r, &body, 4<<20)
 				targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, true)
-				pid, ids := d.Account.SyncAsync(targets, legacy)
 				if errs == nil {
 					errs = []account.MutationError{}
 				}
+				pid, ids := d.Account.SyncAsync(targets, legacy, errs...)
 				httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 			}
 		}
@@ -595,14 +606,14 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				return
 			}
 			targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, false)
-			if len(targets) == 0 {
+			if len(targets) == 0 && len(errs) == 0 {
 				httpx.WriteError(w, http.StatusBadRequest, "未选择任何账号")
 				return
 			}
-			pid, ids := d.Account.BatchUpdateAsync(targets, *body.Status)
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
+			pid, ids := d.Account.BatchUpdateAsync(targets, *body.Status, errs...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 		})
 
@@ -632,6 +643,23 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 			if errs == nil {
 				errs = []account.MutationError{}
 			}
+			events := account.OperationErrorEvents("bind_group", errs, 0, time.Now().UTC())
+			statusLabel, tone := "已完成", "success"
+			message := "账号分组已更新"
+			if len(errs) > 0 {
+				if len(updatedIDs) == 0 {
+					statusLabel, tone = "失败", "danger"
+				} else {
+					statusLabel, tone = "部分完成", "warning"
+				}
+				message = fmt.Sprintf("账号分组已更新 %d 个，失败 %d 个", len(updatedIDs), len(errs))
+			}
+			summaryItems := []account.OperationSummaryItem{{Key: "updated", Label: "已更新", Value: len(updatedIDs)}}
+			if len(errs) > 0 {
+				summaryItems = append(summaryItems, account.OperationSummaryItem{
+					Key: "failed", Label: "失败", Value: len(errs), Tone: "danger",
+				})
+			}
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{
 				"group_id":      body.GroupID,
 				"groups":        groups,
@@ -641,12 +669,12 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				"updated_ids":   updatedIDs,
 				"removed_ids":   []string{},
 				"errors":        errs,
-				"events":        []any{},
+				"events":        events,
 				"items":         []any{},
-				"status_label":  "已完成",
-				"tone":          "success",
-				"message":       "账号分组已更新",
-				"summary_items": []account.OperationSummaryItem{{Key: "updated", Label: "已更新", Value: len(updatedIDs)}},
+				"status_label":  statusLabel,
+				"tone":          tone,
+				"message":       message,
+				"summary_items": summaryItems,
 			})
 		})
 

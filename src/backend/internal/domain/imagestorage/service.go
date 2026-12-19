@@ -810,7 +810,7 @@ func (s *Service) TestWebDAV(ctx context.Context) map[string]any {
 	return map[string]any{"ok": ok, "status": resp.StatusCode, "error": errVal}
 }
 
-func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]int, error) {
+func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]any, error) {
 	cfg := s.settingsSvc.Get().ImageStorage
 	if !cfg.Enabled || cfg.WebDAVURL == "" {
 		return nil, errors.New("WebDAV 未启用或未配置")
@@ -823,6 +823,7 @@ func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]int, error)
 	s.mu.RUnlock()
 
 	uploaded, skipped, failed := 0, 0, 0
+	failures := []map[string]string{}
 	for _, e := range entries {
 		if e.WebDAV || !e.Local {
 			skipped++
@@ -831,10 +832,12 @@ func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]int, error)
 		data, err := os.ReadFile(filepath.Join(s.imagesDir, filepath.FromSlash(e.Path)))
 		if err != nil {
 			failed++
+			failures = append(failures, map[string]string{"path": e.Path, "error": err.Error()})
 			continue
 		}
 		if err := s.uploadWebDAV(ctx, cfg, e.Path, data); err != nil {
 			failed++
+			failures = append(failures, map[string]string{"path": e.Path, "error": err.Error()})
 			continue
 		}
 		s.mu.Lock()
@@ -850,7 +853,12 @@ func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]int, error)
 		_ = s.saveIndexLocked()
 		s.mu.Unlock()
 	}
-	return map[string]int{"uploaded": uploaded, "skipped": skipped, "failed": failed}, nil
+	return map[string]any{
+		"uploaded": uploaded,
+		"skipped":  skipped,
+		"failed":   failed,
+		"errors":   failures,
+	}, nil
 }
 
 func (s *Service) ensureWebDAVDirs(ctx context.Context, cfg settings.ImageStorage, relPath string) error {
