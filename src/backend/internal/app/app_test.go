@@ -2,7 +2,11 @@ package app
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -128,5 +132,26 @@ func TestFullApplicationHTTPIntegration(t *testing.T) {
 		if rec := doReq(http.MethodGet, ep, nil, cfg.AuthKey); rec.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d %s", ep, rec.Code, rec.Body.String())
 		}
+	}
+
+	// 8. Import browser conversation history images into the gallery with hash deduplication
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+	recImport := doReq(http.MethodPost, "/api/images/import", map[string]any{"images": []string{dataURL}}, cfg.AuthKey)
+	if recImport.Code != http.StatusOK || !strings.Contains(recImport.Body.String(), `"imported":1`) {
+		t.Fatalf("POST /api/images/import failed: %d %s", recImport.Code, recImport.Body.String())
+	}
+	recImportDup := doReq(http.MethodPost, "/api/images/import", map[string]any{"images": []string{dataURL}}, cfg.AuthKey)
+	if recImportDup.Code != http.StatusOK || !strings.Contains(recImportDup.Body.String(), `"duplicated":1`) || !strings.Contains(recImportDup.Body.String(), `"imported":0`) {
+		t.Fatalf("duplicate POST /api/images/import failed: %d %s", recImportDup.Code, recImportDup.Body.String())
+	}
+	recImportBad := doReq(http.MethodPost, "/api/images/import", map[string]any{"images": []string{"data:text/plain;base64,aGVsbG8="}}, cfg.AuthKey)
+	if recImportBad.Code != http.StatusOK || !strings.Contains(recImportBad.Body.String(), `"failed":1`) || !strings.Contains(recImportBad.Body.String(), "仅支持 data:image") {
+		t.Fatalf("invalid POST /api/images/import failed: %d %s", recImportBad.Code, recImportBad.Body.String())
 	}
 }

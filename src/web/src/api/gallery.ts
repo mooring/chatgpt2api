@@ -104,6 +104,21 @@ export interface GalleryCleanupResult {
   message: string
 }
 
+export interface GalleryHistoryImportItem {
+  status: 'imported' | 'duplicate' | 'failed'
+  url?: string
+  path?: string
+  error?: string
+}
+
+export interface GalleryHistoryImportResult {
+  imported: number
+  duplicated: number
+  failed: number
+  items: GalleryHistoryImportItem[]
+  message: string
+}
+
 export type GalleryParams = {
   page?: number
   page_size?: number
@@ -180,5 +195,10 @@ export const galleryApi = {
   pushToGenBox: (path: string) =>
     apiClient.post<{ path: string }, GalleryGenBoxPushResult>('/api/images/genbox-push', {
       path,
+    }),
+
+  importHistoryImages: (images: string[]) =>
+    apiClient.post<{ images: string[] }, GalleryHistoryImportResult>('/api/images/import', {
+      images,
     }),
 }

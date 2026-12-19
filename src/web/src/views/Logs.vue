@@ -355,7 +355,7 @@ const systemLogsQuery = usePagedQuery({
   error: logsLoadError,
   errorMessage: '日志加载失败',
   fetch: ({ page, pageSize }) => logsApi.listSystem({
-    type: filters.type || undefined,
+    type: filters.type === 'call' ? undefined : filters.type || undefined,
     start_date: filters.startDate || undefined,
     end_date: filters.endDate || undefined,
     status: filters.status || undefined,

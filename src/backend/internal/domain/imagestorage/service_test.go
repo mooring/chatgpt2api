@@ -3,11 +3,13 @@ package imagestorage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -65,6 +67,78 @@ func TestImageStorageLifecycle(t *testing.T) {
 	removed := svc.Delete(context.Background(), []string{entry.Path}, "", "", false)
 	if removed != 1 {
 		t.Fatalf("expected 1 deleted, got %d", removed)
+	}
+}
+
+func TestImportImagesDeduplicatesExistingGallery(t *testing.T) {
+	dir := t.TempDir()
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "import.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, err := settings.NewService(db.GORM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(dir, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makePNG := func(r, g, b uint8) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+		img.Set(0, 0, color.RGBA{R: r, G: g, B: b, A: 255})
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	first := makePNG(10, 20, 30)
+	second := makePNG(40, 50, 60)
+	if _, _, err := svc.Save(context.Background(), first, "png"); err != nil {
+		t.Fatal(err)
+	}
+
+	res := svc.ImportImages(context.Background(), [][]byte{first, second, second, []byte("not an image")})
+	if res.Imported != 1 || res.Duplicated != 2 || res.Failed != 1 {
+		t.Fatalf("unexpected import counts: %+v", res)
+	}
+	if !strings.Contains(res.Message, "失败 1 张") || !strings.Contains(res.Message, "无法识别") {
+		t.Fatalf("expected concrete import failure detail, got %q", res.Message)
+	}
+	page := svc.QueryGallery("", "", "", "", 1, 24)
+	if page.Total != 2 {
+		t.Fatalf("expected gallery to contain 2 unique images, got %d", page.Total)
+	}
+
+	// Legacy index entries without sha256 must still deduplicate by file content.
+	indexFile := filepath.Join(dir, "image_index.json")
+	rawIndex, err := os.ReadFile(indexFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries map[string]IndexEntry
+	if err := json.Unmarshal(rawIndex, &entries); err != nil {
+		t.Fatal(err)
+	}
+	for k, entry := range entries {
+		entry.SHA256 = ""
+		entries[k] = entry
+	}
+	rawIndex, _ = json.Marshal(entries)
+	if err := os.WriteFile(indexFile, rawIndex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewService(dir, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = reloaded.ImportImages(context.Background(), [][]byte{second})
+	if res.Imported != 0 || res.Duplicated != 1 {
+		t.Fatalf("expected legacy entry deduplication, got %+v", res)
 	}
 }
 

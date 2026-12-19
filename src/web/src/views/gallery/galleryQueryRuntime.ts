@@ -53,7 +53,7 @@ export function useGalleryQueryRuntime(options: GalleryQueryRuntimeOptions) {
       page,
       page_size: Number(size),
       media_type: 'all',
-      tag: tagFilter.value,
+      tag: tagFilter.value === 'all' ? '' : tagFilter.value,
       search: searchQuery.value,
       start_date: startDate.value,
       end_date: endDate.value,

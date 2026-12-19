@@ -8,6 +8,45 @@ import (
 	"chatgpt2api/internal/domain/settings"
 )
 
+func TestQueryTypeFilterSupportsCallAndAccountViews(t *testing.T) {
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "log-types.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	settingsSvc, _ := settings.NewService(db.GORM)
+	svc := NewService(db.GORM, settingsSvc)
+	svc.Record(RecordInput{
+		Endpoint: "/v1/chat/completions",
+		Method:   "POST",
+		Model:    "gpt-5.6",
+		CallType: "chat",
+		Status:   "success",
+	})
+	svc.Record(RecordInput{
+		Endpoint: "/api/accounts/1/test",
+		Method:   "POST",
+		Model:    "gpt-image-2",
+		CallType: "image",
+		Status:   "failed",
+	})
+
+	callPage := svc.Query(QueryParams{Type: "call", Limit: 20})
+	if callPage["total"] != int64(2) {
+		t.Fatalf("expected call view to include all call records, got %+v", callPage)
+	}
+	accountPage := svc.Query(QueryParams{Type: "account", Limit: 20})
+	if accountPage["total"] != int64(1) {
+		t.Fatalf("expected account view to include account endpoint records, got %+v", accountPage)
+	}
+	imagePage := svc.Query(QueryParams{Type: "image", Limit: 20})
+	if imagePage["total"] != int64(1) {
+		t.Fatalf("expected direct call_type filter to remain supported, got %+v", imagePage)
+	}
+}
+
 func TestCallRecordWaterfallAndAttemptsProjection(t *testing.T) {
 	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "logs.db"))
 	db, err := database.Open(dbURL)

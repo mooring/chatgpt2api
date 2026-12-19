@@ -15,6 +15,7 @@ export const preferenceKeys = {
   studioChatReasoningEffort: 'studio-chat-reasoning-effort',
   studioConversationBadges: 'studio-conversation-badges',
   studioConversations: 'studio-conversations',
+  studioHistoryImportedImages: 'studio-history-imported-images',
   studioFullscreen: 'studio-fullscreen',
   studioFileKind: 'studio-file-kind',
   studioImageModel: 'studio-image-model',

@@ -311,7 +311,12 @@ func (s *Service) Query(p QueryParams) map[string]any {
 	}
 
 	q := s.db.Model(&database.CallRecord{})
-	if p.Type != "" && p.Type != "all" {
+	switch p.Type {
+	case "", "all", "call":
+		// All Go Call Records are API call logs; "call" is the UI default filter.
+	case "account":
+		q = q.Where("endpoint LIKE ?", "/api/accounts/%")
+	default:
 		q = q.Where("call_type = ?", p.Type)
 	}
 	if p.Status != "" {

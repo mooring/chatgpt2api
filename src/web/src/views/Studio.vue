@@ -243,6 +243,7 @@ import {
 } from '@/views/studio/studioConversationPersistenceRuntime'
 import { useStudioConversationSelectionRuntime } from '@/views/studio/studioConversationSelectionRuntime'
 import { useStudioFileTaskRuntime } from '@/views/studio/studioFileTaskRuntime'
+import { importStoredStudioHistoryImages } from '@/views/studio/studioHistoryImageImportRuntime'
 import { useStudioImageTaskRuntime } from '@/views/studio/studioImageTaskRuntime'
 import { useStudioLayoutRuntime } from '@/views/studio/studioLayoutRuntime'
 import { useStudioMessageRuntime } from '@/views/studio/studioMessageRuntime'
@@ -834,6 +835,19 @@ function initializeStudio() {
   imageTaskRuntime.schedulePoll()
   void fileTaskRuntime.refresh()
   fileTaskRuntime.schedulePoll()
+  void importStoredStudioHistoryImages({
+    conversations: conversations.value,
+    onResult: (result) => {
+      if (result.failed > 0) {
+        toast.error(result.message, '历史图片导入失败')
+      } else if (result.imported > 0) {
+        toast.success(result.message, '历史图片已入库')
+      }
+    },
+    onError: (message) => {
+      toast.error(message, '历史图片导入失败')
+    },
+  })
 }
 
 function activateStudio() {

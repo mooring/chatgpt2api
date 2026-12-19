@@ -75,6 +75,7 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 		r.Get("/api/model-catalog", func(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSON(w, http.StatusOK, d.Catalog.GetCatalog())
 		})
+		r.Post("/api/images/import", importHistoryImagesHandler(d))
 	})
 
 	// Admin endpoints

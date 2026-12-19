@@ -50,6 +50,7 @@ type IndexEntry struct {
 	Height     *int             `json:"height,omitempty"`
 	Local      bool             `json:"local"`
 	WebDAV     bool             `json:"webdav"`
+	SHA256     string           `json:"sha256,omitempty"`
 	GenBoxPush *GenBoxPushState `json:"genbox_push,omitempty"`
 }
 
@@ -101,6 +102,7 @@ type Service struct {
 	settingsSvc *settings.Service
 
 	mu         sync.RWMutex
+	importMu   sync.Mutex
 	index      map[string]IndexEntry
 	tags       map[string][]string
 	webdavDirs map[string]struct{}
@@ -241,6 +243,7 @@ func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (Ind
 	if w > 0 && h > 0 {
 		wp, hp = &w, &h
 	}
+	sum := sha256.Sum256(data)
 	entry := IndexEntry{
 		ID:        id,
 		Path:      relPath,
@@ -253,6 +256,7 @@ func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (Ind
 		Height:    hp,
 		Local:     storedLocal,
 		WebDAV:    storedWebDAV,
+		SHA256:    hex.EncodeToString(sum[:]),
 	}
 
 	s.mu.Lock()
