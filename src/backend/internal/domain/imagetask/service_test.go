@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +28,85 @@ import (
 	"chatgpt2api/internal/protocol/filter"
 	"chatgpt2api/internal/upstream/chatgpt"
 )
+
+func TestProcessAndSaveImageStoresBase64WithMatchingExtension(t *testing.T) {
+	dir := t.TempDir()
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "save-image.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, err := settings.NewService(db.GORM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageSvc, err := imagestorage.NewService(dir, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{settingsSvc: settingsSvc, storageSvc: storageSvc}
+
+	jpegImg := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	jpegImg.Set(0, 0, color.RGBA{R: 200, A: 255})
+	var jpegBuf bytes.Buffer
+	if err := jpeg.Encode(&jpegBuf, jpegImg, nil); err != nil {
+		t.Fatal(err)
+	}
+	jpgAsset, err := svc.processAndSaveImage(context.Background(), jpegBuf.Bytes(), "auto", "", "jpeg prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(jpgAsset.Path, ".jpg") || jpgAsset.MimeType != "image/jpeg" || jpgAsset.URL == "" || jpgAsset.B64JSON == "" {
+		t.Fatalf("expected jpeg asset with .jpg path and base64, got %+v", jpgAsset)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(jpgAsset.B64JSON)
+	if err != nil || !bytes.Equal(decoded, jpegBuf.Bytes()) {
+		t.Fatalf("expected stored base64 to match saved jpeg bytes, err=%v", err)
+	}
+
+	pngImg := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	pngImg.Set(0, 0, color.RGBA{G: 200, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, pngImg); err != nil {
+		t.Fatal(err)
+	}
+	pngAsset, err := svc.processAndSaveImage(context.Background(), pngBuf.Bytes(), "auto", "", "png prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(pngAsset.Path, ".png") || pngAsset.MimeType != "image/png" || pngAsset.B64JSON == "" {
+		t.Fatalf("expected png asset with .png path and base64, got %+v", pngAsset)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "images", filepath.FromSlash(pngAsset.Path))); err != nil {
+		t.Fatalf("expected saved png file on disk: %v", err)
+	}
+}
+
+func TestLoadFromDiskNormalizesInterruptedTaskContract(t *testing.T) {
+	dir := t.TempDir()
+	tasksFile := filepath.Join(dir, "image_tasks.json")
+	raw, err := json.Marshal([]ImageTaskRow{{
+		ID:             "task-interrupted",
+		Status:         "running",
+		Terminal:       false,
+		RequestedCount: 1,
+		PendingCount:   1,
+		Results:        []ImageTaskAsset{},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tasksFile, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{tasksFile: tasksFile, tasks: map[string]*ImageTaskRow{}}
+	svc.loadFromDisk()
+	task := svc.tasks["task-interrupted"]
+	if task == nil || !task.Terminal || task.Status != "failed" || task.PendingCount != 0 || task.FailedCount != 1 {
+		t.Fatalf("unexpected interrupted task projection: %+v", task)
+	}
+}
 
 func TestMultiImageGenerationAndAutoPushGenBox(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
@@ -109,6 +191,11 @@ func TestMultiImageGenerationAndAutoPushGenBox(t *testing.T) {
 	})
 	if err != nil || len(res.Assets) != 2 || len(res.AttemptLogs) != 2 {
 		t.Fatalf("expected 2 assets and 2 attempt logs, got assets=%d logs=%d err=%v", len(res.Assets), len(res.AttemptLogs), err)
+	}
+	for _, asset := range res.Assets {
+		if asset.URL == "" || asset.Path == "" || asset.B64JSON == "" {
+			t.Fatalf("expected stored asset to include url, path and base64, got %+v", asset)
+		}
 	}
 
 	// 2. Async Studio task should auto-push to GenBox

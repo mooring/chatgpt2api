@@ -19,8 +19,29 @@ import (
 	"chatgpt2api/internal/upstream/chatgpt"
 )
 
+func serveMockSentinel(w http.ResponseWriter, r *http.Request) bool {
+	switch r.URL.Path {
+	case "/":
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html></html>"))
+		return true
+	case "/sentinel/chat-requirements/prepare":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"prepare_token":"p","proofofwork":{"required":false}}`))
+		return true
+	case "/sentinel/chat-requirements/finalize":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"req-token"}`))
+		return true
+	}
+	return false
+}
+
 func TestChatResponsesAnthropicAndSearchWithMockUpstream(t *testing.T) {
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, `data: {"conversation_id":"conv-test-1","message":{"id":"m-1","author":{"role":"assistant"},"content":{"parts":["Hello "]}}}`)
@@ -100,6 +121,9 @@ func TestChatResponsesAnthropicAndSearchWithMockUpstream(t *testing.T) {
 func TestResponsesToolsAnthropicToolUseAndCacheReplay(t *testing.T) {
 	upstreamHits := 0
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
 		upstreamHits++
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -219,6 +243,9 @@ func TestThinkingEffortNormalizationAndForwarding(t *testing.T) {
 
 	var seenEffort string
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		seenEffort, _ = body["thinking_effort"].(string)

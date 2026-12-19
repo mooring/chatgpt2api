@@ -360,7 +360,7 @@ export interface DashboardResponse {
     image_storage: {
       enabled: boolean
       mode: 'local' | 'webdav' | 'both'
-      status: 'not_checked'
+      status: 'not_checked' | 'ok'
       available: boolean | null
       image_count: number | null
       image_size_bytes: number | null

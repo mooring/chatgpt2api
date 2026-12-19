@@ -50,6 +50,51 @@ func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("upstream HTTP %d (%s): %s", e.StatusCode, e.Code, e.Message)
 }
 
+func parseUpstreamErrorMessage(raw []byte) string {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return ""
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) == nil {
+		for _, key := range []string{"detail", "message"} {
+			if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+		if detail, ok := payload["detail"].(map[string]any); ok {
+			for _, key := range []string{"message", "error"} {
+				if value, ok := detail[key].(string); ok && strings.TrimSpace(value) != "" {
+					return strings.TrimSpace(value)
+				}
+			}
+		}
+		if errObj, ok := payload["error"].(map[string]any); ok {
+			if value, ok := errObj["message"].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+		if value, ok := payload["error"].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return text
+}
+
+func newUpstreamError(statusCode int, rawBody []byte) *UpstreamError {
+	message := parseUpstreamErrorMessage(rawBody)
+	if message == "" {
+		message = http.StatusText(statusCode)
+	}
+	return &UpstreamError{
+		StatusCode:  statusCode,
+		Code:        fmt.Sprintf("http_%d", statusCode),
+		Message:     message,
+		RateLimited: statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden,
+		AuthInvalid: statusCode == http.StatusUnauthorized,
+	}
+}
+
 type Citation struct {
 	Title      string `json:"title"`
 	URL        string `json:"url"`
@@ -137,7 +182,8 @@ func (c *Client) buildHeaders(acc database.UpstreamAccount, cfg settings.Values)
 		"Origin":                  "https://chatgpt.com",
 		"Referer":                 "https://chatgpt.com/",
 		"User-Agent":              ua,
-		"OAI-Language":            "en-US",
+		"OAI-Language":            "zh-CN",
+		"OAI-Session-Id":          uuid.NewString(),
 		"OAI-Client-Version":      ClientVersion,
 		"OAI-Client-Build-Number": ClientBuildNum,
 	}
@@ -218,14 +264,29 @@ func (c *Client) SyncAccount(ctx context.Context, acc database.UpstreamAccount, 
 	if err != nil {
 		return account.UpstreamSyncOutcome{Error: err.Error()}
 	}
-	if rMe.StatusCode == http.StatusUnauthorized || rMe.StatusCode == http.StatusForbidden {
-		return account.UpstreamSyncOutcome{Status: "abnormal", Error: fmt.Sprintf("认证失败 HTTP %d", rMe.StatusCode)}
+	if rMe.StatusCode == http.StatusUnauthorized {
+		detail := parseUpstreamErrorMessage(rMe.Bytes())
+		if detail == "" {
+			detail = "认证失败 HTTP 401"
+		}
+		return account.UpstreamSyncOutcome{Status: "abnormal", Error: detail}
+	}
+	if rMe.StatusCode == http.StatusForbidden {
+		detail := parseUpstreamErrorMessage(rMe.Bytes())
+		if detail == "" {
+			detail = "上游访问受限 HTTP 403"
+		}
+		return account.UpstreamSyncOutcome{Status: "limited", Error: detail}
 	}
 	if rMe.StatusCode == http.StatusTooManyRequests {
 		return account.UpstreamSyncOutcome{Status: "limited", Error: "上游限流 HTTP 429"}
 	}
 	if rMe.StatusCode >= 400 {
-		return account.UpstreamSyncOutcome{Error: fmt.Sprintf("上游同步失败 HTTP %d", rMe.StatusCode)}
+		detail := parseUpstreamErrorMessage(rMe.Bytes())
+		if detail == "" {
+			detail = fmt.Sprintf("上游同步失败 HTTP %d", rMe.StatusCode)
+		}
+		return account.UpstreamSyncOutcome{Error: detail}
 	}
 
 	plan := acc.PlanType
@@ -563,13 +624,7 @@ func (c *Client) GenerateCodexImage(ctx context.Context, acc database.UpstreamAc
 
 	if resp.StatusCode >= 400 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, &UpstreamError{
-			StatusCode:  resp.StatusCode,
-			Code:        fmt.Sprintf("http_%d", resp.StatusCode),
-			Message:     strings.TrimSpace(string(rawErr)),
-			RateLimited: resp.StatusCode == http.StatusTooManyRequests,
-			AuthInvalid: resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden,
-		}
+		return nil, newUpstreamError(resp.StatusCode, rawErr)
 	}
 
 	var results [][]byte
@@ -630,11 +685,7 @@ func mapUpstreamModelSlug(model string) string {
 	case m == "", m == "auto", strings.HasPrefix(m, "gpt-image-2.5"), strings.HasPrefix(m, "gpt-image-2.6"):
 		return "auto"
 	case m == "gpt-5.6":
-		return "gpt-5-3"
-	case m == "gpt-5.5":
-		return "gpt-5-5"
-	case m == "gpt-5.5-thinking":
-		return "gpt-5-5-thinking"
+		return "gpt-5.6-terra-wm"
 	default:
 		return model
 	}
@@ -662,12 +713,17 @@ func (c *Client) StreamConversation(
 		}
 	}
 	cli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, timeout))
-	cli.DisableAutoReadResponse()
 
 	headers := c.buildHeaders(acc, cfg)
 	headers["Accept"] = "text/event-stream"
+	requirements, requirementsErr := c.getChatRequirements(ctx, cli, acc, headers)
+	if requirementsErr != nil {
+		return ConversationResult{}, requirementsErr
+	}
+	applyChatRequirements(headers, requirements)
 
 	var promptParts []string
+	lastUserPrompt := ""
 	for _, msg := range req.Messages {
 		if strings.TrimSpace(msg.Content) == "" {
 			continue
@@ -678,6 +734,7 @@ func (c *Client) StreamConversation(
 			promptParts = append(promptParts, "[Assistant]\n"+msg.Content)
 		} else {
 			promptParts = append(promptParts, msg.Content)
+			lastUserPrompt = msg.Content
 		}
 	}
 	combinedPrompt := strings.Join(promptParts, "\n\n")
@@ -685,80 +742,144 @@ func (c *Client) StreamConversation(
 		combinedPrompt = "Hello"
 	}
 
-	contentObj := map[string]any{
-		"content_type": "text",
-		"parts":        []any{combinedPrompt},
-	}
-	msgMeta := map[string]any{}
-	if len(req.References) > 0 {
-		parts := make([]any, 0, len(req.References)+1)
-		attachments := make([]map[string]any, 0, len(req.References))
-		for _, ref := range req.References {
-			parts = append(parts, map[string]any{
-				"content_type":  "image_asset_pointer",
-				"asset_pointer": "file-service://" + ref.FileID,
-				"width":         ref.Width,
-				"height":        ref.Height,
-				"size_bytes":    ref.FileSize,
-			})
-			attachments = append(attachments, map[string]any{
-				"id":        ref.FileID,
-				"name":      ref.FileName,
-				"size":      ref.FileSize,
-				"mime_type": ref.MimeType,
-				"width":     ref.Width,
-				"height":    ref.Height,
-			})
-		}
-		parts = append(parts, combinedPrompt)
-		contentObj = map[string]any{
-			"content_type": "multimodal_text",
-			"parts":        parts,
-		}
-		msgMeta["attachments"] = attachments
-	}
-
-	userMsg := map[string]any{
-		"id":      uuid.NewString(),
-		"author":  map[string]string{"role": "user"},
-		"content": contentObj,
-	}
-	if len(msgMeta) > 0 {
-		userMsg["metadata"] = msgMeta
-	}
-
-	payload := map[string]any{
-		"action":                        "next",
-		"messages":                      []map[string]any{userMsg},
-		"parent_message_id":             uuid.NewString(),
-		"model":                         mapUpstreamModelSlug(req.Model),
-		"timezone_offset_min":           -480,
-		"history_and_training_disabled": req.HistoryDisabled,
-		"conversation_mode":             map[string]string{"kind": "primary_assistant"},
-	}
-	if req.ConversationID != "" {
-		payload["conversation_id"] = req.ConversationID
-	}
-	if req.WebSearch {
-		payload["system_hints"] = []string{"search"}
-	}
+	var payload map[string]any
+	requestPath := "/conversation"
+	conversationPath := "/backend-api/conversation"
 	if req.ImageMode {
-		payload["system_hints"] = []string{"picture_v2"}
-	}
-	if req.ThinkingEffort != "" {
-		payload["thinking_effort"] = req.ThinkingEffort
+		imagePrompt := strings.TrimSpace(lastUserPrompt)
+		if imagePrompt == "" {
+			imagePrompt = combinedPrompt
+		}
+		conduitToken, prepErr := c.prepareImageConversation(ctx, cli, headers, imagePrompt, req.Model)
+		if prepErr != nil {
+			return ConversationResult{}, prepErr
+		}
+		headers["Accept"] = "text/event-stream"
+		headers["Content-Type"] = "application/json"
+		if conduitToken != "" {
+			headers["X-Conduit-Token"] = conduitToken
+		}
+		headers["X-Oai-Turn-Trace-Id"] = uuid.NewString()
+		payload = buildImageConversationPayload(imagePrompt, req.Model, req.References)
+		requestPath = "/f/conversation"
+		conversationPath = "/backend-api/f/conversation"
+	} else {
+		conversationMessages := make([]map[string]any, 0, max(1, len(req.Messages)))
+		if len(req.References) == 0 {
+			for _, msg := range req.Messages {
+				if strings.TrimSpace(msg.Content) == "" {
+					continue
+				}
+				role := strings.TrimSpace(msg.Role)
+				if role == "" {
+					role = "user"
+				}
+				conversationMessages = append(conversationMessages, map[string]any{
+					"id":     uuid.NewString(),
+					"author": map[string]string{"role": role},
+					"content": map[string]any{
+						"content_type": "text",
+						"parts":        []any{msg.Content},
+					},
+				})
+			}
+		}
+		if len(conversationMessages) == 0 {
+			contentObj := map[string]any{
+				"content_type": "text",
+				"parts":        []any{combinedPrompt},
+			}
+			msgMeta := map[string]any{}
+			if len(req.References) > 0 {
+				parts := make([]any, 0, len(req.References)+1)
+				attachments := make([]map[string]any, 0, len(req.References))
+				for _, ref := range req.References {
+					parts = append(parts, map[string]any{
+						"content_type":  "image_asset_pointer",
+						"asset_pointer": "file-service://" + ref.FileID,
+						"width":         ref.Width,
+						"height":        ref.Height,
+						"size_bytes":    ref.FileSize,
+					})
+					attachments = append(attachments, map[string]any{
+						"id":       ref.FileID,
+						"mimeType": ref.MimeType,
+						"name":     ref.FileName,
+						"size":     ref.FileSize,
+						"width":    ref.Width,
+						"height":   ref.Height,
+					})
+				}
+				parts = append(parts, combinedPrompt)
+				contentObj = map[string]any{
+					"content_type": "multimodal_text",
+					"parts":        parts,
+				}
+				msgMeta["attachments"] = attachments
+			}
+			userMsg := map[string]any{
+				"id":      uuid.NewString(),
+				"author":  map[string]string{"role": "user"},
+				"content": contentObj,
+			}
+			if len(msgMeta) > 0 {
+				userMsg["metadata"] = msgMeta
+			}
+			conversationMessages = append(conversationMessages, userMsg)
+		}
+
+		systemHints := []string{}
+		if req.WebSearch {
+			systemHints = []string{"search"}
+		}
+		payload = map[string]any{
+			"action":                        "next",
+			"messages":                      conversationMessages,
+			"parent_message_id":             uuid.NewString(),
+			"model":                         mapUpstreamModelSlug(req.Model),
+			"conversation_mode":             map[string]string{"kind": "primary_assistant"},
+			"conversation_origin":           nil,
+			"force_paragen":                 false,
+			"force_paragen_model_slug":      "",
+			"force_rate_limit":              false,
+			"force_use_sse":                 true,
+			"history_and_training_disabled": req.HistoryDisabled,
+			"reset_rate_limits":             false,
+			"suggestions":                   []any{},
+			"supported_encodings":           []any{},
+			"system_hints":                  systemHints,
+			"timezone":                      "Asia/Shanghai",
+			"timezone_offset_min":           -480,
+			"variant_purpose":               "comparison_implicit",
+			"websocket_request_id":          uuid.NewString(),
+			"client_contextual_info": map[string]any{
+				"is_dark_mode":      false,
+				"time_since_loaded": 120,
+				"page_height":       900,
+				"page_width":        1400,
+				"pixel_ratio":       2,
+				"screen_height":     1440,
+				"screen_width":      2560,
+			},
+		}
+		if req.ConversationID != "" {
+			payload["conversation_id"] = req.ConversationID
+		}
+		if req.ThinkingEffort != "" {
+			payload["thinking_effort"] = req.ThinkingEffort
+		}
 	}
 
-	resp, err := cli.R().SetContext(ctx).SetHeaders(headers).SetBody(payload).Post(c.baseURL + "/conversation")
+	headers["X-OpenAI-Target-Path"] = conversationPath
+	headers["X-OpenAI-Target-Route"] = conversationPath
+	resp, err := cli.R().SetContext(ctx).DisableAutoReadResponse().SetHeaders(headers).SetBody(payload).Post(c.baseURL + requestPath)
 	if err != nil {
 		return ConversationResult{}, err
 	}
 	if shouldResetSession(resp.StatusCode, cfg.ProxyRuntime.ResetSessionStatusCode) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		retryCli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, timeout))
-		retryCli.DisableAutoReadResponse()
-		resp, err = retryCli.R().SetContext(ctx).SetHeaders(headers).SetBody(payload).Post(c.baseURL + "/conversation")
+		resp, err = cli.R().SetContext(ctx).DisableAutoReadResponse().SetHeaders(headers).SetBody(payload).Post(c.baseURL + requestPath)
 		if err != nil {
 			return ConversationResult{}, err
 		}
@@ -767,17 +888,7 @@ func (c *Client) StreamConversation(
 
 	if resp.StatusCode >= 400 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		upErr := &UpstreamError{
-			StatusCode:  resp.StatusCode,
-			Code:        fmt.Sprintf("http_%d", resp.StatusCode),
-			Message:     strings.TrimSpace(string(rawErr)),
-			RateLimited: resp.StatusCode == http.StatusTooManyRequests,
-			AuthInvalid: resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden,
-		}
-		if upErr.Message == "" {
-			upErr.Message = http.StatusText(resp.StatusCode)
-		}
-		return ConversationResult{}, upErr
+		return ConversationResult{}, newUpstreamError(resp.StatusCode, rawErr)
 	}
 
 	var (
@@ -914,6 +1025,8 @@ func (c *Client) GetConversation(ctx context.Context, acc database.UpstreamAccou
 	cfg := c.settingsSvc.Get()
 	cli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, 30*time.Second))
 	headers := c.buildHeaders(acc, cfg)
+	path := fmt.Sprintf("/backend-api/conversation/%s", conversationID)
+	setTargetHeaders(headers, path)
 
 	resp, err := cli.R().SetContext(ctx).SetHeaders(headers).Get(fmt.Sprintf("%s/conversation/%s", c.baseURL, conversationID))
 	if err != nil {
@@ -1092,6 +1205,13 @@ func (c *Client) DownloadInterpreterFile(ctx context.Context, acc database.Upstr
 	return dlResp.Bytes(), nil
 }
 
+func assetProxyLabel(proxyURL string) string {
+	if strings.TrimSpace(proxyURL) == "" {
+		return "直连"
+	}
+	return "代理"
+}
+
 func (c *Client) DownloadAsset(ctx context.Context, acc database.UpstreamAccount, proxyURL, fileID string) ([]byte, string, error) {
 	cfg := c.settingsSvc.Get()
 	cli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, 60*time.Second))
@@ -1103,7 +1223,7 @@ func (c *Client) DownloadAsset(ctx context.Context, acc database.UpstreamAccount
 	resp, err := cli.R().SetContext(ctx).SetHeaders(headers).SetSuccessResult(&dlInfo).
 		Get(fmt.Sprintf("%s/files/%s/download", c.baseURL, fileID))
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("请求上游图像下载地址失败：%w", err)
 	}
 	if shouldResetSession(resp.StatusCode, cfg.ProxyRuntime.ResetSessionStatusCode) {
 		retryCli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, 60*time.Second))
@@ -1112,29 +1232,76 @@ func (c *Client) DownloadAsset(ctx context.Context, acc database.UpstreamAccount
 		resp, err = retryCli.R().SetContext(ctx).SetHeaders(retryHeaders).SetSuccessResult(&dlInfo).
 			Get(fmt.Sprintf("%s/files/%s/download", c.baseURL, fileID))
 		if err != nil {
-			return nil, "", err
+			return nil, "", fmt.Errorf("请求上游图像下载地址失败：%w", err)
 		}
 	}
 	if resp.StatusCode >= 400 || dlInfo.DownloadURL == "" {
-		return nil, "", fmt.Errorf("resolve asset download URL failed: HTTP %d", resp.StatusCode)
+		detail := parseUpstreamErrorMessage(resp.Bytes())
+		if detail == "" {
+			if resp.StatusCode >= 400 {
+				detail = http.StatusText(resp.StatusCode)
+			} else {
+				detail = "响应缺少 download_url"
+			}
+		}
+		return nil, "", fmt.Errorf("解析上游图像下载地址失败：HTTP %d: %s", resp.StatusCode, detail)
 	}
-	resProxy := resolveResourceProxy(cfg, proxyURL)
-	dlCli := tlsclient.NewReqClient(c.newReqOpts(resProxy, 90*time.Second))
-	dlResp, err := dlCli.R().SetContext(ctx).Get(dlInfo.DownloadURL)
-	if err != nil {
-		return nil, "", err
+
+	resProxy := strings.TrimSpace(resolveResourceProxy(cfg, proxyURL))
+	proxyCandidates := []string{resProxy}
+	if accountProxy := strings.TrimSpace(proxyURL); accountProxy != "" && accountProxy != resProxy {
+		proxyCandidates = append(proxyCandidates, accountProxy)
 	}
-	if shouldResetSession(dlResp.StatusCode, cfg.ProxyRuntime.ResetSessionStatusCode) {
-		retryCli := tlsclient.NewReqClient(c.newReqOpts(resProxy, 90*time.Second))
-		dlResp, err = retryCli.R().SetContext(ctx).Get(dlInfo.DownloadURL)
-		if err != nil {
-			return nil, "", err
+	downloadHeaders := map[string]string{}
+	if parsedURL, parseErr := url.Parse(strings.TrimSpace(dlInfo.DownloadURL)); parseErr == nil {
+		baseURL, baseErr := url.Parse(c.baseURL)
+		sameOrigin := parsedURL.Host == "" || (baseErr == nil && strings.EqualFold(parsedURL.Host, baseURL.Host))
+		if sameOrigin {
+			downloadHeaders = copyMap(headers)
+			setTargetHeaders(downloadHeaders, parsedURL.Path)
+		} else {
+			for _, key := range []string{
+				"User-Agent", "Origin", "Referer", "OAI-Device-Id", "OAI-Language",
+				"OAI-Client-Version", "OAI-Client-Build-Number", "Cookie",
+			} {
+				if value := strings.TrimSpace(headers[key]); value != "" {
+					downloadHeaders[key] = value
+				}
+			}
 		}
 	}
-	if dlResp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("download asset failed: HTTP %d", dlResp.StatusCode)
+	var lastErr error
+	for _, proxy := range proxyCandidates {
+		for attempt := 1; attempt <= 2; attempt++ {
+			dlCli := tlsclient.NewReqClient(c.newReqOpts(proxy, 180*time.Second))
+			dlResp, requestErr := dlCli.R().SetContext(ctx).SetHeaders(downloadHeaders).Get(dlInfo.DownloadURL)
+			if requestErr != nil {
+				lastErr = fmt.Errorf("下载上游图像失败（%s，第 %d 次）：%w", assetProxyLabel(proxy), attempt, requestErr)
+				continue
+			}
+			if dlResp.StatusCode >= 400 {
+				detail := parseUpstreamErrorMessage(dlResp.Bytes())
+				if detail == "" {
+					detail = http.StatusText(dlResp.StatusCode)
+				}
+				lastErr = fmt.Errorf("下载上游图像失败（%s，第 %d 次）：HTTP %d: %s", assetProxyLabel(proxy), attempt, dlResp.StatusCode, detail)
+				if dlResp.StatusCode < 500 && dlResp.StatusCode != http.StatusForbidden && dlResp.StatusCode != http.StatusTooManyRequests && dlResp.StatusCode != http.StatusRequestTimeout {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return nil, "", ctx.Err()
+				case <-time.After(300 * time.Millisecond):
+				}
+				continue
+			}
+			return dlResp.Bytes(), dlResp.GetContentType(), nil
+		}
 	}
-	return dlResp.Bytes(), dlResp.GetContentType(), nil
+	if lastErr == nil {
+		lastErr = errors.New("下载上游图像失败：未知错误")
+	}
+	return nil, "", lastErr
 }
 
 func (c *Client) DeleteConversation(ctx context.Context, acc database.UpstreamAccount, proxyURL, conversationID string) error {

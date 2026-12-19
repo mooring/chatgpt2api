@@ -140,10 +140,31 @@ func TestUpstreamQuotaMemoryUploadCodexAndConversationParsing(t *testing.T) {
 	}
 }
 
+func serveMockSentinel(w http.ResponseWriter, r *http.Request) bool {
+	switch r.URL.Path {
+	case "/":
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html></html>"))
+		return true
+	case "/sentinel/chat-requirements/prepare":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"prepare_token":"p","proofofwork":{"required":false}}`))
+		return true
+	case "/sentinel/chat-requirements/finalize":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"req-token"}`))
+		return true
+	}
+	return false
+}
+
 func TestResetSessionStatusCodeRetry(t *testing.T) {
 	calls := 0
 	var deviceIDs []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
 		calls++
 		deviceIDs = append(deviceIDs, r.Header.Get("OAI-Device-Id"))
 		if calls == 1 {
@@ -177,6 +198,216 @@ func TestResetSessionStatusCodeRetry(t *testing.T) {
 	}
 	if len(deviceIDs) != 2 || deviceIDs[0] != "fixed-device-id" || deviceIDs[1] != "fixed-device-id" {
 		t.Fatalf("expected fixed OAI-Device-Id on retry, got %v", deviceIDs)
+	}
+}
+
+func TestUpstreamErrorParsesDetailAndClassifiesForbidden(t *testing.T) {
+	raw := []byte(`{"detail":"Unusual activity has been detected from your device. Try again later. (uuid)"}`)
+	err := newUpstreamError(http.StatusForbidden, raw)
+	if err.Message != "Unusual activity has been detected from your device. Try again later. (uuid)" {
+		t.Fatalf("expected parsed detail message, got %q", err.Message)
+	}
+	if err.AuthInvalid {
+		t.Fatal("403 unusual activity must not be treated as a permanent auth failure")
+	}
+	if !err.RateLimited {
+		t.Fatal("403 unusual activity must apply temporary cooldown/account switching")
+	}
+	if got := err.Error(); strings.Contains(got, `{"detail"`) || !strings.Contains(got, "Unusual activity") {
+		t.Fatalf("expected clean detail text in error, got %q", got)
+	}
+
+	unauthorized := newUpstreamError(http.StatusUnauthorized, []byte(`{"detail":"invalid token"}`))
+	if !unauthorized.AuthInvalid || unauthorized.RateLimited || unauthorized.Message != "invalid token" {
+		t.Fatalf("unexpected 401 classification: %+v", unauthorized)
+	}
+}
+
+func TestStreamConversationPayloadContainsRequiredWebFields(t *testing.T) {
+	var payload map[string]any
+	var targetPath, targetRoute, requirementToken, sessionID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
+		targetPath = r.Header.Get("X-OpenAI-Target-Path")
+		targetRoute = r.Header.Get("X-OpenAI-Target-Route")
+		requirementToken = r.Header.Get("OpenAI-Sentinel-Chat-Requirements-Token")
+		sessionID = r.Header.Get("OAI-Session-Id")
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"conversation_id":"conv-1","message":{"id":"m1","author":{"role":"assistant"},"content":{"parts":["ok"]}}}`)
+		fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "payload.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, _ := settings.NewService(db.GORM)
+	cli := NewClient(settingsSvc)
+	cli.SetBaseURL(srv.URL)
+	res, err := cli.StreamConversation(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", ConversationRequest{
+		Model: "gpt-5.6",
+		Messages: []ConversationMessage{
+			{Role: "system", Content: "be concise"},
+			{Role: "user", Content: "hi"},
+		},
+		HistoryDisabled: true,
+	}, nil)
+	if err != nil || res.Text != "ok" {
+		t.Fatalf("StreamConversation failed: res=%+v err=%v", res, err)
+	}
+	for _, field := range []string{
+		"timezone", "timezone_offset_min", "variant_purpose", "websocket_request_id",
+		"force_use_sse", "supported_encodings", "system_hints", "client_contextual_info",
+	} {
+		if _, ok := payload[field]; !ok {
+			t.Fatalf("expected conversation payload field %q, got %+v", field, payload)
+		}
+	}
+	if payload["timezone"] != "Asia/Shanghai" || payload["force_use_sse"] != true {
+		t.Fatalf("unexpected conversation payload values: %+v", payload)
+	}
+	messages, ok := payload["messages"].([]any)
+	if !ok || len(messages) != 2 {
+		t.Fatalf("expected two role messages, got %+v", payload["messages"])
+	}
+	if targetPath != "/backend-api/conversation" || targetRoute != "/backend-api/conversation" {
+		t.Fatalf("expected conversation target headers, got path=%q route=%q", targetPath, targetRoute)
+	}
+	if requirementToken != "req-token" {
+		t.Fatalf("expected sentinel requirements token header, got %q", requirementToken)
+	}
+	if sessionID == "" {
+		t.Fatal("expected OAI-Session-Id header")
+	}
+}
+
+func TestStreamConversationImageUsesPictureFlow(t *testing.T) {
+	var payload map[string]any
+	var conduitToken, targetPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveMockSentinel(w, r) {
+			return
+		}
+		switch r.URL.Path {
+		case "/f/conversation/prepare":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"conduit_token":"ct-1"}`))
+			return
+		case "/f/conversation":
+			conduitToken = r.Header.Get("X-Conduit-Token")
+			targetPath = r.Header.Get("X-OpenAI-Target-Path")
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode image request body: %v", err)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"conversation_id":"conv-img","message":{"id":"m1","author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"image_asset_pointer","asset_pointer":"file-service://file-img-1"}]}}}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "image-flow.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, _ := settings.NewService(db.GORM)
+	cli := NewClient(settingsSvc)
+	cli.SetBaseURL(srv.URL)
+	res, err := cli.StreamConversation(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", ConversationRequest{
+		Model:     "gpt-image-2",
+		Messages:  []ConversationMessage{{Role: "user", Content: "draw a cat"}},
+		ImageMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("image StreamConversation failed: %v", err)
+	}
+	if len(res.ImageFileIDs) != 1 || res.ImageFileIDs[0] != "file-img-1" {
+		t.Fatalf("expected image file id, got %+v", res)
+	}
+	if payload["model"] != "gpt-5-3" || payload["client_prepare_state"] != "sent" {
+		t.Fatalf("unexpected image payload: %+v", payload)
+	}
+	if conduitToken != "ct-1" || targetPath != "/backend-api/f/conversation" {
+		t.Fatalf("unexpected image headers: conduit=%q target=%q", conduitToken, targetPath)
+	}
+}
+
+func TestDownloadAssetReportsOriginalFailureDetail(t *testing.T) {
+	var sameOriginAuth string
+	var sameOriginTarget string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files/file-1/download":
+			http.Error(w, `{"detail":"download ticket expired"}`, http.StatusForbidden)
+		case "/files/file-2/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + srv.URL + `/blob/file-2"}`))
+		case "/files/file-3/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + srv.URL + `/backend-api/estuary/content?id=3"}`))
+		case "/backend-api/estuary/content":
+			sameOriginAuth = r.Header.Get("Authorization")
+			sameOriginTarget = r.Header.Get("X-OpenAI-Target-Path")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("png-bytes"))
+		case "/blob/file-2":
+			http.Error(w, `{"detail":"asset host denied"}`, http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "download-error.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, _ := settings.NewService(db.GORM)
+	cli := NewClient(settingsSvc)
+	cli.SetBaseURL(srv.URL)
+
+	if _, _, err := cli.DownloadAsset(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", "file-1"); err == nil ||
+		!strings.Contains(err.Error(), "解析上游图像下载地址失败") || !strings.Contains(err.Error(), "download ticket expired") {
+		t.Fatalf("expected translated resolve error with raw detail, got %v", err)
+	}
+	if _, _, err := cli.DownloadAsset(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", "file-2"); err == nil ||
+		!strings.Contains(err.Error(), "下载上游图像失败") || !strings.Contains(err.Error(), "asset host denied") || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected translated download error with raw detail, got %v", err)
+	}
+	data, _, err := cli.DownloadAsset(context.Background(), database.UpstreamAccount{AccessToken: "tok"}, "", "file-3")
+	if err != nil || string(data) != "png-bytes" {
+		t.Fatalf("expected same-origin download to succeed, data=%q err=%v", data, err)
+	}
+	if sameOriginAuth != "Bearer tok" || sameOriginTarget != "/backend-api/estuary/content" {
+		t.Fatalf("expected same-origin auth and target headers, auth=%q target=%q", sameOriginAuth, sameOriginTarget)
+	}
+}
+
+func TestMapUpstreamModelSlugUsesCurrentCatalog(t *testing.T) {
+	if got := mapUpstreamModelSlug("gpt-6"); got != "gpt-6" {
+		t.Fatalf("expected gpt-6 passthrough, got %q", got)
+	}
+	if got := mapUpstreamModelSlug("gpt-5.6-terra-wm"); got != "gpt-5.6-terra-wm" {
+		t.Fatalf("expected current slug passthrough, got %q", got)
+	}
+	if got := mapUpstreamModelSlug("gpt-5.6"); got != "gpt-5.6-terra-wm" {
+		t.Fatalf("expected legacy gpt-5.6 alias mapping, got %q", got)
 	}
 }
 

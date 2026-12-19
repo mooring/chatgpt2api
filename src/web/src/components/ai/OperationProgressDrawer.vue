@@ -63,9 +63,9 @@
         </div>
       </section>
 
-      <section v-if="error" class="operation-progress-error text-red-600 dark:text-red-400" role="alert" aria-live="assertive">
+      <section v-if="error" class="operation-progress-error scrollbar-slim text-red-600 dark:text-red-400" role="alert" aria-live="assertive">
         <Icon icon="lucide:circle-alert" class="h-4 w-4 shrink-0" />
-        <p class="min-w-0 break-words text-xs leading-5">{{ error }}</p>
+        <p class="min-w-0 whitespace-pre-wrap break-words text-xs leading-5">{{ error }}</p>
       </section>
 
       <section class="operation-progress-events" aria-label="任务记录">
@@ -357,9 +357,13 @@ watch(minimized, async (value) => {
 
 .operation-progress-error {
   display: flex;
-  flex: 0 0 auto;
+  min-height: 0;
+  max-height: min(45dvh, 24rem);
+  flex: 0 1 auto;
   align-items: flex-start;
   gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-bottom: 1px solid hsl(var(--border));
   background: hsl(0 84% 60% / 0.08);
   padding: 10px 16px;

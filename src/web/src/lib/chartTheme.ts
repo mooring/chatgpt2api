@@ -35,6 +35,16 @@ export const modelColorPalette = [
 // 当前实际模型显式绑定，避免主力模型在不同图表中颜色漂移。
 export const modelColors: Record<string, string> = {
   auto: '#64748B',
+  'gpt-5.6-terra-wm': modelColorPalette[0],
+  'gpt-5.6-luna-wm': modelColorPalette[9],
+  'gpt-5-6-mini': modelColorPalette[6],
+  'gpt-5-6-t-mini': modelColorPalette[8],
+  'gpt-5-6-t-mini-mini': modelColorPalette[7],
+  'gpt-6': modelColorPalette[2],
+  'gpt-6-mini': modelColorPalette[3],
+  'gpt-6-t-mini': modelColorPalette[4],
+  'gpt-6-t-mini-mini': modelColorPalette[5],
+  research: modelColorPalette[1],
   'gpt-5.5': modelColorPalette[0],
   'gpt-5-5': modelColorPalette[0],
   'gpt-5-5-thinking': modelColorPalette[9],

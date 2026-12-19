@@ -158,6 +158,51 @@ func (s *Service) proxyGroupNameMap() map[string]string {
 	return m
 }
 
+func cleanErrorDisplay(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	prefix := ""
+	candidate := text
+	if index := strings.Index(text, "{"); index > 0 {
+		prefix = strings.TrimSpace(text[:index])
+		candidate = text[index:]
+	}
+	if !strings.HasPrefix(candidate, "{") {
+		return text
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(candidate), &payload); err != nil {
+		return text
+	}
+	message := ""
+	for _, key := range []string{"detail", "message", "error"} {
+		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+			message = strings.TrimSpace(value)
+			break
+		}
+		if nested, ok := payload[key].(map[string]any); ok {
+			for _, nestedKey := range []string{"message", "error", "detail"} {
+				if value, ok := nested[nestedKey].(string); ok && strings.TrimSpace(value) != "" {
+					message = strings.TrimSpace(value)
+					break
+				}
+			}
+		}
+		if message != "" {
+			break
+		}
+	}
+	if message == "" {
+		return text
+	}
+	if prefix != "" {
+		return prefix + " " + message
+	}
+	return message
+}
+
 func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]database.AccountGroup, proxyGroups map[string]string) AccountRow {
 	meta := parseMeta(acc.MetadataJSON)
 	now := time.Now().UTC()
@@ -201,7 +246,8 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 	// Backend status precedence: disabled -> rate limited -> abnormal -> active
 	backendStatus, statusCat, statusLabel, statusTone := "正常", "normal", "正常", "success"
 	reasonCode := ""
-	reason := acc.StatusReason
+	reason := cleanErrorDisplay(acc.StatusReason)
+	rawError := cleanErrorDisplay(acc.LastError)
 	if !acc.Enabled || acc.Status == "disabled" || acc.Status == "禁用" {
 		backendStatus, statusCat, statusLabel, statusTone = "禁用", "disabled", "禁用", "neutral"
 		reasonCode = "disabled"
@@ -355,7 +401,7 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 	}
 	var lastTokenErrPtr *string
 	if acc.RefreshTokenInvalidMsg != "" {
-		msg := acc.RefreshTokenInvalidMsg
+		msg := cleanErrorDisplay(acc.RefreshTokenInvalidMsg)
 		lastTokenErrPtr = &msg
 	}
 
@@ -375,7 +421,7 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 		StatusTone:                 statusTone,
 		StatusReasonCode:           reasonCode,
 		StatusReason:               reason,
-		StatusRawError:             acc.LastError,
+		StatusRawError:             rawError,
 		Enabled:                    acc.Enabled,
 		EnabledAction:              enabledAction,
 		EnabledActionLabel:         enabledActionLabel,
@@ -403,14 +449,14 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 		MemoryOperationStatus:      memOpStatus,
 		MemoryOperationLabel:       memOpLabel,
 		MemoryOperationTone:        memOpTone,
-		MemoryOperationError:       acc.MemoryLastOpMessage,
+		MemoryOperationError:       cleanErrorDisplay(acc.MemoryLastOpMessage),
 		MemoryOperationAt:          memOpAt,
 		MemoryClearStatus:          clearStatus,
 		MemoryClearLabel:           clearLabel,
 		MemoryClearTone:            clearTone,
 		MemoryClearAt:              clearAt,
 		MemoryClearedAt:            clearedAt,
-		MemoryClearError:           acc.MemoryClearMessage,
+		MemoryClearError:           cleanErrorDisplay(acc.MemoryClearMessage),
 		MemoryActions:              memActions,
 		QuotaRemaining:             meta.QuotaRemaining,
 		QuotaUnknown:               meta.QuotaUnknown,
@@ -452,9 +498,9 @@ func (s *Service) ProjectDetail(acc database.UpstreamAccount) AccountDetail {
 			"group_id":    row.GroupID,
 		},
 		Diagnostics: map[string]any{
-			"remote_check_error":    acc.LastError,
-			"refresh_error":         meta.LastRefreshErr,
-			"token_refresh_error":   acc.RefreshTokenInvalidMsg,
+			"remote_check_error":    cleanErrorDisplay(acc.LastError),
+			"refresh_error":         cleanErrorDisplay(meta.LastRefreshErr),
+			"token_refresh_error":   cleanErrorDisplay(acc.RefreshTokenInvalidMsg),
 			"last_invalid_at":       meta.LastInvalidAt,
 			"last_refresh_error_at": meta.LastRefreshErrAt,
 			"last_token_refresh_at": row.LastTokenRefreshAt,
@@ -950,13 +996,16 @@ func (s *Service) GetProgress(progressID string) (*OperationProgress, bool) {
 		return nil, false
 	}
 	cp := *p
-	cp.Events = append([]OperationEvent(nil), p.Events...)
-	cp.SummaryItems = append([]OperationSummaryItem(nil), p.SummaryItems...)
+	cp.Events = make([]OperationEvent, len(p.Events))
+	copy(cp.Events, p.Events)
+	cp.SummaryItems = make([]OperationSummaryItem, len(p.SummaryItems))
+	copy(cp.SummaryItems, p.SummaryItems)
 	return &cp, true
 }
 
 func mutationErrorSummary(errs []MutationError) string {
 	parts := make([]string, 0, len(errs))
+	seen := map[string]struct{}{}
 	for _, item := range errs {
 		message := strings.TrimSpace(item.Message)
 		if message == "" {
@@ -965,11 +1014,11 @@ func mutationErrorSummary(errs []MutationError) string {
 		if message == "" {
 			continue
 		}
-		if id := strings.TrimSpace(item.ID); id != "" {
-			parts = append(parts, id+": "+message)
-		} else {
-			parts = append(parts, message)
+		if _, ok := seen[message]; ok {
+			continue
 		}
+		seen[message] = struct{}{}
+		parts = append(parts, message)
 	}
 	return strings.Join(parts, "; ")
 }
@@ -1481,7 +1530,9 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 	proxyURL := s.resolveAccountProxy(*acc)
 	outcome := ops.SyncAccount(ctx, *acc, proxyURL)
 	if outcome.Error != "" {
-		acc.LastError = outcome.Error
+		cleanError := cleanErrorDisplay(outcome.Error)
+		acc.LastError = cleanError
+		acc.StatusReason = cleanError
 		if outcome.Status != "" {
 			acc.Status = outcome.Status
 		}
@@ -1489,7 +1540,7 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 		acc.MetadataJSON = marshalMeta(meta)
 		acc.UpdatedAt = now
 		_ = s.db.Save(acc).Error
-		return errors.New(outcome.Error)
+		return errors.New(cleanError)
 	}
 	if outcome.Email != "" {
 		acc.Email = outcome.Email
@@ -1514,6 +1565,7 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 		acc.Status = "active"
 	}
 	acc.LastError = ""
+	acc.StatusReason = ""
 	acc.LastSyncedAt = &now
 	acc.MetadataJSON = marshalMeta(meta)
 	acc.UpdatedAt = now
@@ -2051,6 +2103,7 @@ func (s *Service) ReleaseImageSlot(accountID uint64) {
 
 func (s *Service) RecordOutcome(accountID uint64, success bool, rateLimited bool, authInvalid bool, errMsg string) {
 	now := time.Now().UTC()
+	cleanError := cleanErrorDisplay(errMsg)
 	updates := map[string]any{
 		"last_used_at": now,
 		"updated_at":   now,
@@ -2059,16 +2112,19 @@ func (s *Service) RecordOutcome(accountID uint64, success bool, rateLimited bool
 		updates["success_count"] = gorm.Expr("success_count + 1")
 		updates["status"] = "active"
 		updates["last_error"] = ""
+		updates["status_reason"] = ""
+		updates["rate_limited_until"] = nil
 	} else {
 		updates["error_count"] = gorm.Expr("error_count + 1")
-		updates["last_error"] = errMsg
+		updates["last_error"] = cleanError
 		if rateLimited {
 			until := now.Add(15 * time.Minute)
 			updates["status"] = "limited"
 			updates["rate_limited_until"] = until
+			updates["status_reason"] = cleanError
 		} else if authInvalid {
 			updates["status"] = "abnormal"
-			updates["status_reason"] = errMsg
+			updates["status_reason"] = cleanError
 		}
 	}
 	_ = s.db.Model(&database.UpstreamAccount{}).Where("id = ?", accountID).Updates(updates).Error

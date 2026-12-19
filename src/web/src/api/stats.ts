@@ -237,8 +237,15 @@ function validateStorage(value: unknown) {
   if (imageStorage.mode !== 'local' && imageStorage.mode !== 'webdav' && imageStorage.mode !== 'both') {
     contractError('response.storage.image_storage.mode', 'local | webdav | both')
   }
-  if (imageStorage.status !== 'not_checked') {
-    contractError('response.storage.image_storage.status', 'not_checked')
+  if (imageStorage.status !== 'not_checked' && imageStorage.status !== 'ok') {
+    contractError('response.storage.image_storage.status', 'not_checked | ok')
+  }
+  if (imageStorage.status === 'ok') {
+    expectBoolean(imageStorage.available, 'response.storage.image_storage.available')
+    ;['image_count', 'image_size_bytes'].forEach((field) => {
+      expectNumber(imageStorage[field], `response.storage.image_storage.${field}`, true)
+    })
+    return
   }
   if (imageStorage.available !== null) {
     expectBoolean(imageStorage.available, 'response.storage.image_storage.available')

@@ -11,16 +11,17 @@ import (
 )
 
 var DefaultChatModels = []string{
-	"gpt-5.6",
+	"gpt-5.6-terra-wm",
+	"gpt-5.6-luna-wm",
+	"gpt-5-6-mini",
+	"gpt-5-6-t-mini",
+	"gpt-5-6-t-mini-mini",
+	"gpt-6",
+	"gpt-6-mini",
+	"gpt-6-t-mini",
+	"gpt-6-t-mini-mini",
+	"research",
 	"auto",
-	"gpt-5.5",
-	"gpt-5.5-thinking",
-	"gpt-5.2",
-	"gpt-5.1",
-	"gpt-5",
-	"gpt-4o",
-	"o3",
-	"o4-mini",
 }
 
 var BuiltinWebImageModels = []string{

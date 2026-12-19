@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -19,11 +20,13 @@ import (
 )
 
 const (
-	OAuthClientID     = "app_EMoamEEZ73f0CkXaXp7hrann"
-	OAuthAuthorizeURL = "https://auth.openai.com/oauth/authorize"
-	OAuthTokenURL     = "https://auth.openai.com/oauth/token"
-	OAuthRedirectURI  = "http://localhost:1455/auth/callback"
-	OAuthScope        = "openid profile email offline_access"
+	OAuthClientID         = "app_EMoamEEZ73f0CkXaXp7hrann"
+	OAuthRefreshClientID  = "app_2SKx67EdpoN0G6j64rFvigXD"
+	OAuthRefreshUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+	OAuthAuthorizeURL     = "https://auth.openai.com/oauth/authorize"
+	OAuthTokenURL         = "https://auth.openai.com/oauth/token"
+	OAuthRedirectURI      = "http://localhost:1455/auth/callback"
+	OAuthScope            = "openid profile email offline_access"
 )
 
 type LoginSession struct {
@@ -185,6 +188,7 @@ func RefreshAccessToken(ctx context.Context, refreshToken, proxyURL string, skip
 		ProxyURL:      proxyURL,
 		SkipSSLVerify: skipSSL,
 		Timeout:       30 * time.Second,
+		UserAgent:     OAuthRefreshUserAgent,
 		Impersonate:   true,
 	})
 	var body struct {
@@ -194,32 +198,60 @@ func RefreshAccessToken(ctx context.Context, refreshToken, proxyURL string, skip
 		ExpiresIn    int64  `json:"expires_in"`
 		Error        any    `json:"error"`
 		ErrorDesc    string `json:"error_description"`
+		Code         string `json:"code"`
+		Message      string `json:"message"`
 	}
 	resp, reqErr := client.R().
 		SetContext(ctx).
+		SetHeader("Accept", "application/json").
+		SetMaxResponseSize(256 << 10).
 		SetFormData(map[string]string{
 			"grant_type":    "refresh_token",
-			"client_id":     OAuthClientID,
+			"client_id":     OAuthRefreshClientID,
 			"refresh_token": rt,
 		}).
-		SetSuccessResult(&body).
-		SetErrorResult(&body).
 		Post(OAuthTokenURL)
 	if reqErr != nil {
-		return TokenResult{}, false, reqErr
+		return TokenResult{}, false, fmt.Errorf("OAuth 刷新请求失败: %w", reqErr)
 	}
-	if resp.StatusCode >= 400 || body.AccessToken == "" {
-		errCode := strings.ToLower(fmt.Sprint(body.Error))
-		if resp.StatusCode == 400 || resp.StatusCode == 401 {
-			if strings.Contains(errCode, "invalid_grant") || strings.Contains(strings.ToLower(body.ErrorDesc), "refresh token") || strings.Contains(strings.ToLower(body.ErrorDesc), "revoked") {
-				terminal = true
-			}
+	rawBody := append([]byte(nil), resp.Bytes()...)
+	var decodeErr error
+	if strings.TrimSpace(string(rawBody)) == "" {
+		decodeErr = errors.New("响应内容为空")
+	} else {
+		decodeErr = json.Unmarshal(rawBody, &body)
+	}
+	if resp.StatusCode >= 400 || decodeErr != nil || body.AccessToken == "" {
+		errCode, errDesc := oauthRefreshErrorFields(body.Error, body.ErrorDesc, body.Code, body.Message)
+		if isTerminalRefreshError(resp.StatusCode, errCode, errDesc) {
+			terminal = true
 		}
-		msg := body.ErrorDesc
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d (%s)", resp.StatusCode, errCode)
+		parts := make([]string, 0, 3)
+		if decodeErr != nil {
+			parts = append(parts, fmt.Sprintf("响应不是合法 JSON: %s", decodeErr.Error()))
 		}
-		return TokenResult{}, terminal, errors.New(msg)
+		if errDesc != "" {
+			parts = append(parts, errDesc)
+		}
+		if errCode != "" && !strings.Contains(strings.ToLower(errDesc), strings.ToLower(errCode)) {
+			parts = append(parts, errCode)
+		}
+		if body.AccessToken == "" && resp.StatusCode < 400 && decodeErr == nil {
+			parts = append(parts, "响应缺少 access_token")
+		}
+		detail := strings.Join(parts, " - ")
+		if detail == "" {
+			detail = "未返回错误说明"
+		}
+		rawText := oauthRawResponseText(rawBody, 4096)
+		if rawText == "" {
+			rawText = "<空>"
+		}
+		detail = fmt.Sprintf("%s；原始响应：%s", detail, rawText)
+		if resp.StatusCode > 0 {
+			detail = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return TokenResult{}, terminal, errors.New(detail)
 	}
 	return TokenResult{
 		AccessToken:  body.AccessToken,
@@ -230,6 +262,74 @@ func RefreshAccessToken(ctx context.Context, refreshToken, proxyURL string, skip
 }
 
 // ParseJWTClaims extracts email, user_id, plan, iat, and exp from an unverified JWT payload.
+func oauthRefreshErrorFields(value any, errorDesc, topCode, topMessage string) (code, description string) {
+	code = strings.TrimSpace(topCode)
+	description = strings.TrimSpace(errorDesc)
+	if description == "" {
+		description = strings.TrimSpace(topMessage)
+	}
+	text := func(v any) string {
+		if v == nil {
+			return ""
+		}
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
+	switch nested := value.(type) {
+	case string:
+		if code == "" {
+			code = strings.TrimSpace(nested)
+		}
+	case map[string]any:
+		if code == "" {
+			for _, key := range []string{"code", "error", "type"} {
+				if v := text(nested[key]); v != "" {
+					code = v
+					break
+				}
+			}
+		}
+		if description == "" {
+			for _, key := range []string{"message", "error_description", "description"} {
+				if v := text(nested[key]); v != "" {
+					description = v
+					break
+				}
+			}
+		}
+	default:
+		if code == "" {
+			code = text(value)
+		}
+	}
+	return code, description
+}
+
+func isTerminalRefreshError(statusCode int, errorCode, description string) bool {
+	if statusCode == http.StatusRequestTimeout || statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(errorCode)) {
+	case "invalid_grant", "invalid_refresh_token", "refresh_token_invalidated":
+		return true
+	}
+	return statusCode >= 400 && statusCode < 500 &&
+		strings.Contains(strings.ToLower(description), "session has ended")
+}
+
+func oauthRawResponseText(raw []byte, limit int) string {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || limit <= 0 {
+		return text
+	}
+	if len(text) <= limit {
+		return text
+	}
+	return fmt.Sprintf("%s...（已截断，原始响应共 %d 字节）", text[:limit], len(text))
+}
+
 func ParseJWTClaims(token string) JWTClaims {
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) < 2 {

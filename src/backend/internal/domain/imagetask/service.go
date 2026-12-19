@@ -198,15 +198,30 @@ func (s *Service) loadFromDisk() {
 	var list []*ImageTaskRow
 	if json.Unmarshal(raw, &list) == nil {
 		now := time.Now().UTC().Format(time.RFC3339)
+		changed := false
 		for _, t := range list {
 			if !t.Terminal {
 				t.Status = "failed"
 				t.Terminal = true
+				t.StageCode = "interrupted"
+				t.StageLabel = "任务中断"
 				t.ErrorCode = "interrupted_by_restart"
 				t.PublicError = "服务重启导致任务中断"
+				t.PendingCount = 0
+				t.FailedCount = t.RequestedCount - t.SucceededCount
+				if t.FailedCount < 0 {
+					t.FailedCount = 0
+				}
 				t.UpdatedAt = now
+				changed = true
+			} else if t.PendingCount != 0 {
+				t.PendingCount = 0
+				changed = true
 			}
 			s.tasks[t.ID] = t
+		}
+		if changed {
+			s.saveLocked()
 		}
 	}
 }
@@ -353,6 +368,13 @@ func (s *Service) ResumePoll(ownerID, taskID string, extraTimeoutSecs float64) (
 	}
 	t.Status = "running"
 	t.Terminal = false
+	t.PendingCount = t.RequestedCount - t.SucceededCount
+	if t.PendingCount < 1 {
+		t.PendingCount = 1
+	}
+	t.FailedCount = 0
+	t.ErrorCode = ""
+	t.PublicError = ""
 	t.Actions.ResumePoll = false
 	t.StageCode = "polling"
 	t.StageLabel = "恢复轮询结果"
@@ -394,7 +416,7 @@ func (s *Service) ResumePoll(ownerID, taskID string, extraTimeoutSecs float64) (
 			if dlErr != nil {
 				continue
 			}
-			asset, aErr := s.processAndSaveImage(context.Background(), raw, size, outFmt, prompt, "url")
+			asset, aErr := s.processAndSaveImage(context.Background(), raw, size, outFmt, prompt)
 			if aErr == nil {
 				assets = append(assets, asset)
 			}
@@ -442,6 +464,10 @@ func (s *Service) finishResumePoll(taskID string, assets []ImageTaskAsset, textR
 		t.StageCode = "poll_timeout"
 		t.StageLabel = "轮询超时"
 		t.ErrorCode = "poll_timeout"
+		t.FailedCount = t.RequestedCount - t.SucceededCount
+		if t.FailedCount < 0 {
+			t.FailedCount = 0
+		}
 		if pollErr != nil {
 			t.PublicError = pollErr.Error()
 		} else {
@@ -749,7 +775,7 @@ func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req Generate
 			}
 			dlStart := time.Now()
 			for _, raw := range rawImgs {
-				if asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt, req.ResponseFormat); aErr == nil {
+				if asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt); aErr == nil {
 					result.Assets = append(result.Assets, asset)
 				}
 			}
@@ -873,15 +899,19 @@ func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req Generate
 		}
 
 		dlStart := time.Now()
+		downloadErrors := make([]string, 0)
 		for _, fid := range fileIDs {
 			raw, _, dlErr := s.upstream.DownloadAsset(ctx, acc, proxyURL, fid)
 			if dlErr != nil {
+				downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s：%v", fid, dlErr))
 				continue
 			}
-			asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt, req.ResponseFormat)
-			if aErr == nil {
-				result.Assets = append(result.Assets, asset)
+			asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt)
+			if aErr != nil {
+				downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s 保存失败：%v", fid, aErr))
+				continue
 			}
+			result.Assets = append(result.Assets, asset)
 		}
 		attLog.TimingsMs["download_ms"] = int(time.Since(dlStart).Milliseconds())
 
@@ -899,7 +929,11 @@ func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req Generate
 			return result, nil
 		}
 		lastErr = errors.New("上游返回图像但下载失败")
+		if len(downloadErrors) > 0 {
+			lastErr = fmt.Errorf("上游返回图像但下载失败：%s", strings.Join(downloadErrors, "；"))
+		}
 		attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "generated_but_delivery_failed"
+		attLog.UpstreamError = lastErr.Error()
 		attLog.PublicError = lastErr.Error()
 		attLog.DurationMs = time.Since(attStart).Milliseconds()
 		result.AttemptLogs = append(result.AttemptLogs, attLog)
@@ -908,7 +942,7 @@ func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req Generate
 	return result, lastErr
 }
 
-func (s *Service) processAndSaveImage(ctx context.Context, raw []byte, size, outFmt, prompt, responseFormat string) (ImageTaskAsset, error) {
+func (s *Service) processAndSaveImage(ctx context.Context, raw []byte, size, outFmt, prompt string) (ImageTaskAsset, error) {
 	cfg := s.settingsSvc.Get()
 	processed, _ := media.UpscaleIfNeeded(raw, size, cfg.ImageUpscaleEngine, cfg.ImageUpscaleEnabled)
 	if outFmt != "" {
@@ -920,18 +954,15 @@ func (s *Service) processAndSaveImage(ctx context.Context, raw []byte, size, out
 	if err != nil {
 		return ImageTaskAsset{}, err
 	}
-	asset := ImageTaskAsset{
+	return ImageTaskAsset{
 		URL:           pubURL,
 		Path:          entry.Path,
+		B64JSON:       base64.StdEncoding.EncodeToString(processed),
 		RevisedPrompt: prompt,
 		MimeType:      entry.MimeType,
 		Width:         entry.Width,
 		Height:        entry.Height,
-	}
-	if responseFormat != "url" {
-		asset.B64JSON = base64.StdEncoding.EncodeToString(processed)
-	}
-	return asset, nil
+	}, nil
 }
 
 func (s *Service) generateSVG(ctx context.Context, req GenerateRequest) (SyncGenerateResult, error) {
@@ -969,11 +1000,9 @@ func (s *Service) generateSVG(ctx context.Context, req GenerateRequest) (SyncGen
 	asset := ImageTaskAsset{
 		URL:           pubURL,
 		Path:          entry.Path,
+		B64JSON:       base64.StdEncoding.EncodeToString(svgBytes),
 		RevisedPrompt: req.Prompt,
 		MimeType:      "image/svg+xml",
-	}
-	if req.ResponseFormat != "url" {
-		asset.B64JSON = base64.StdEncoding.EncodeToString(svgBytes)
 	}
 	return SyncGenerateResult{
 		Assets:         []ImageTaskAsset{asset},

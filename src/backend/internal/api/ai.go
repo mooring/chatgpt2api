@@ -503,7 +503,7 @@ func handleImageChatCompletion(
 		OutputFormat:    outputFormat,
 		FrameCount:      frameCount,
 		FrameDurationMs: frameDurationMs,
-		ResponseFormat:  "url",
+		ResponseFormat:  "b64_json",
 		ReferenceImgs:   refImgs,
 	})
 	durMs := time.Since(start).Milliseconds()
@@ -524,6 +524,17 @@ func handleImageChatCompletion(
 	var mdParts []string
 	var imgURLs []string
 	for idx, a := range res.Assets {
+		if a.B64JSON != "" {
+			mimeType := strings.TrimSpace(a.MimeType)
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+			mdParts = append(mdParts, fmt.Sprintf("![image_%d](data:%s;base64,%s)", idx+1, mimeType, a.B64JSON))
+			if a.URL != "" {
+				imgURLs = append(imgURLs, a.URL)
+			}
+			continue
+		}
 		if a.URL != "" {
 			mdParts = append(mdParts, fmt.Sprintf("![image_%d](%s)", idx+1, a.URL))
 			imgURLs = append(imgURLs, a.URL)
