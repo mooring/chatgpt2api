@@ -56,7 +56,9 @@ chmod 600 /etc/chatgpt2api/.env
 
 ## 3. 原生服务管理（systemd / OpenRC / macOS plist）
 
-Linux 服务安装目标（`make install-systemd` / `make install-openrc`）会幂等创建无登录权限的系统用户和组 `chatgpt2api`，将 `DATA_DIR`、`LOG_DIR` 与 `.env`（权限保持 `0600`）归属到该用户，再以该非 root 用户运行服务；重复执行不会重复创建账号。单独执行 `make install-bin` 不创建服务账号。如需使用已有账号，请同步修改 systemd unit 的 `User` / `Group` 或通过 `/etc/conf.d/chatgpt2api` 覆盖 `CHATGPT2API_USER` / `CHATGPT2API_GROUP`，并自行保证目录和 `.env` 权限正确。
+完成 `make build` 后，推荐执行 `sudo make install`：该目标会根据当前系统自动检测服务管理器（macOS 使用 launchd，Linux 优先 systemd，其次 OpenRC），调用对应平台安装目标，并直接启用和启动服务（开机自启）。如需强制指定平台，可传入 `SERVICE_MANAGER=systemd|openrc|plist`。
+
+Linux 服务安装目标（`make install` / `make install-systemd` / `make install-openrc`）会幂等创建无登录权限的系统用户和组 `chatgpt2api`，将 `DATA_DIR`、`LOG_DIR` 与 `.env`（权限保持 `0600`）归属到该用户，再以该非 root 用户运行服务；重复执行不会重复创建账号。首次安装若 `/etc/chatgpt2api/.env` 不存在，会生成随机 `CHATGPT2API_AUTH_KEY` 并写入该文件，管理员密钥可从 `/etc/chatgpt2api/.env` 查看。单独执行 `make install-bin` 不创建服务账号。如需使用已有账号，请同步修改 systemd unit 的 `User` / `Group` 或通过 `/etc/conf.d/chatgpt2api` 覆盖 `CHATGPT2API_USER` / `CHATGPT2API_GROUP`，并自行保证目录和 `.env` 权限正确。
 
 ### 方式 A：Linux systemd
 
@@ -64,10 +66,10 @@ Linux 服务安装目标（`make install-systemd` / `make install-openrc`）会�
 
 ```bash
 sudo make install-systemd
-sudo vim /etc/chatgpt2api/.env
-sudo systemctl enable --now chatgpt2api
 sudo systemctl status chatgpt2api
 ```
+
+安装目标会渲染服务模板中的二进制与目录路径、执行 `systemctl enable` 并重启服务。
 
 卸载：`sudo make uninstall-systemd`
 
@@ -77,10 +79,10 @@ sudo systemctl status chatgpt2api
 
 ```bash
 sudo make install-openrc
-sudo vim /etc/chatgpt2api/.env
-sudo rc-update add chatgpt2api default
-sudo rc-service chatgpt2api start
+sudo rc-service chatgpt2api status
 ```
+
+安装目标会渲染服务脚本中的二进制与目录路径、执行 `rc-update add chatgpt2api default` 并重启服务。
 
 卸载：`sudo make uninstall-openrc`
 
@@ -90,9 +92,9 @@ sudo rc-service chatgpt2api start
 
 ```bash
 sudo make install-plist
-sudo vim /etc/chatgpt2api/.env
-sudo launchctl load -w /Library/LaunchDaemons/com.chatgpt2api.server.plist
 ```
+
+安装目标会渲染 plist 中的二进制与目录路径，重新加载 `/Library/LaunchDaemons/com.chatgpt2api.server.plist`；`RunAtLoad` 会随加载自动启动服务并在开机时自启。
 
 卸载：`sudo make uninstall-plist`
 

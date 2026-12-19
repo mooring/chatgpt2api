@@ -6,6 +6,7 @@
 + [新增] 根目录 `Makefile` 统一管理前后端构建、检查、测试、打包与服务安装；新增 `systemd`、`OpenRC`、macOS `launchd (.plist)` 三套原生服务管理模板。
 + [新增] 支持 CLI 参数 `--env-file` / `-e` 指定 `.env` 基础设施启动配置，其余业务配置统一由 Web 界面管理并入库。
 + [新增] 应用数据库通过 GORM 同时支持 SQLite3（CGO `mattn/go-sqlite3`）、PostgreSQL 与 MySQL 三种数据库，采用全新 Go Schema。
++ [新增] `make install` 自动检测当前系统的服务管理器（systemd / OpenRC / macOS launchd），安装对应服务并启用开机自启；首次安装会生成随机 `CHATGPT2API_AUTH_KEY` 写入 `.env`，各平台安装目标会直接启动服务。
 + [优化] 图像处理与加密备份全部改为纯 Go 实现（Lanczos3/Catmull-Rom 缩放、格式转换、缩略图、SVG 校验、OpenSSL 兼容 AES-256-CBC 加密），彻底移除 Python 代码/脚本、Node 运行时图片脚本、Docker 部署与在线更新功能。
 + [修复] Linux 服务安装（`make install-openrc` / `make install-systemd` 与 `deploy/install.sh`）会幂等创建 `chatgpt2api` 系统用户和组并修正数据目录、日志目录与 `.env` 归属，创建或授权失败时直接报错；OpenRC 启动前会校验服务用户和组是否存在。
 

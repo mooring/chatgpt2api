@@ -57,16 +57,15 @@ cp .env.example .env
 ## Service Installation
 
 ```bash
-# Linux systemd
+# Auto-detect systemd / OpenRC / macOS launchd, install the service, and enable auto-start
+sudo make install
+
+# Or target a specific platform
 sudo make install-systemd
-
-# Alpine / Gentoo OpenRC
 sudo make install-openrc
-
-# macOS launchd (.plist)
 sudo make install-plist
 ```
 
-Linux service install targets create the `chatgpt2api` system user and group and fix ownership of the data directory, log directory, and `.env`.
+A fresh install writes a randomly generated admin key to `/etc/chatgpt2api/.env`. Linux service install targets also create the `chatgpt2api` system user and group and fix ownership of the data directory, log directory, and `.env`.
 
 See [docs/deployment.md](./docs/deployment.md) and [docs/README.md](./docs/README.md) for full instructions.

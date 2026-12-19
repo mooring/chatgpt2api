@@ -76,19 +76,15 @@ cp .env.example .env
 ## 原生服务管理
 
 ```bash
-# Linux systemd
+# 自动检测 systemd / OpenRC / macOS launchd，安装对应服务并设置开机自启
+sudo make install
+
+# 也可指定平台
 sudo make install-systemd
-sudo systemctl enable --now chatgpt2api
-
-# Alpine / Gentoo OpenRC
 sudo make install-openrc
-sudo rc-update add chatgpt2api default && sudo rc-service chatgpt2api start
-
-# macOS launchd (.plist)
 sudo make install-plist
-sudo launchctl load -w /Library/LaunchDaemons/com.chatgpt2api.server.plist
 ```
 
-Linux 服务安装目标会自动创建 `chatgpt2api` 系统用户和组，并修正数据目录、日志目录与 `.env` 的归属。
+首次安装会生成随机管理员密钥写入 `/etc/chatgpt2api/.env`。Linux 服务安装目标还会自动创建 `chatgpt2api` 系统用户和组，并修正数据目录、日志目录与 `.env` 的归属。
 
 详细构建、配置、备份与运维步骤请参阅 [docs/deployment.md](./docs/deployment.md) 与 [docs/storage-architecture.md](./docs/storage-architecture.md)。

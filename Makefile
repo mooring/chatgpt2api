@@ -28,9 +28,17 @@ DATA_DIR ?= /var/lib/$(APP_NAME)
 LOG_DIR ?= /var/log/$(APP_NAME)
 LAUNCHD_DIR ?= /Library/LaunchDaemons
 LAUNCHD_PLIST := com.chatgpt2api.server.plist
+SERVICE_MANAGER ?= auto
+
+SERVICE_SED := sed \
+	-e 's|/usr/local/bin/$(APP_NAME)|$(INSTALL_BIN)|g' \
+	-e 's|/etc/$(APP_NAME)/.env|$(ETC_DIR)/.env|g' \
+	-e 's|/var/lib/$(APP_NAME)|$(DATA_DIR)|g' \
+	-e 's|/var/log/$(APP_NAME)|$(LOG_DIR)|g'
 
 .PHONY: help tools build web backend backend-only dev-backend dev-web \
 	test test-backend test-web lint tidy package clean \
+	install \
 	install-bin uninstall-bin install-service-account \
 	install-systemd uninstall-systemd \
 	install-openrc uninstall-openrc \
@@ -50,11 +58,12 @@ help:
 	@echo "  make lint               Run go vet and gofmt checks"
 	@echo "  make tidy               Run go mod tidy in $(BACKEND_DIR)"
 	@echo "  make package            Create binary release archive under $(DIST_DIR)/"
-	@echo "  make install-systemd    Install binary and systemd service"
+	@echo "  make install            Auto-detect service manager, install and enable auto-start"
+	@echo "  make install-systemd    Install and enable systemd service"
 	@echo "  make uninstall-systemd  Uninstall systemd service"
-	@echo "  make install-openrc     Install binary and OpenRC service"
+	@echo "  make install-openrc     Install and enable OpenRC service"
 	@echo "  make uninstall-openrc   Uninstall OpenRC service"
-	@echo "  make install-plist      Install binary and macOS launchd plist"
+	@echo "  make install-plist      Install and enable macOS launchd plist"
 	@echo "  make uninstall-plist    Uninstall macOS launchd plist"
 	@echo "  make clean              Remove build artifacts"
 
@@ -128,13 +137,44 @@ package: build
 	rm -rf "$${stage}"; \
 	echo "Packaged $(DIST_DIR)/$${pkg_name}.tar.gz"
 
+install:
+	@set -euo pipefail; \
+	svc="$(SERVICE_MANAGER)"; \
+	if [ "$$svc" = "auto" ]; then \
+		if [ "$$(uname -s)" = "Darwin" ]; then \
+			svc="plist"; \
+		elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then \
+			svc="systemd"; \
+		elif command -v rc-service >/dev/null 2>&1; then \
+			svc="openrc"; \
+		else \
+			echo "Cannot detect a supported service manager (systemd, OpenRC, launchd). Set SERVICE_MANAGER=systemd|openrc|plist." >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	echo "Using service manager: $$svc"; \
+	case "$$svc" in \
+		systemd) $(MAKE) --no-print-directory install-systemd ;; \
+		openrc) $(MAKE) --no-print-directory install-openrc ;; \
+		plist) $(MAKE) --no-print-directory install-plist ;; \
+		*) echo "Unsupported service manager: $$svc (expected auto|systemd|openrc|plist)" >&2; exit 1 ;; \
+	esac
+
 install-bin:
 	@test -x $(BINARY) || (echo "Binary $(BINARY) not found. Run 'make build' first." && exit 1)
 	@install -d -m 0755 $(PREFIX)/bin $(ETC_DIR) $(DATA_DIR) $(LOG_DIR)
 	@install -m 0755 $(BINARY) $(INSTALL_BIN)
 	@if [ ! -f $(ETC_DIR)/.env ]; then \
-		install -m 0600 .env.example $(ETC_DIR)/.env; \
-		echo "Created $(ETC_DIR)/.env from .env.example — edit CHATGPT2API_AUTH_KEY before starting."; \
+		auth_key=$$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true); \
+		{ \
+			echo "CHATGPT2API_HOST=0.0.0.0"; \
+			echo "CHATGPT2API_PORT=3000"; \
+			echo "CHATGPT2API_AUTH_KEY=$$auth_key"; \
+			echo "DATA_DIR=$(DATA_DIR)"; \
+			echo "CHATGPT2API_LOG_LEVEL=info"; \
+		} > $(ETC_DIR)/.env; \
+		chmod 0600 $(ETC_DIR)/.env; \
+		echo "Created $(ETC_DIR)/.env with a generated CHATGPT2API_AUTH_KEY (see file for admin key)."; \
 	fi
 
 uninstall-bin:
@@ -172,10 +212,12 @@ install-service-account: install-bin
 	echo "Service account ready: $(APP_NAME)"
 
 install-systemd: install-service-account
-	@install -m 0644 deploy/systemd/$(APP_NAME).service /etc/systemd/system/$(APP_NAME).service
+	@$(SERVICE_SED) deploy/systemd/$(APP_NAME).service > /etc/systemd/system/$(APP_NAME).service
+	@chmod 0644 /etc/systemd/system/$(APP_NAME).service
 	@systemctl daemon-reload
-	@echo "Installed systemd unit: /etc/systemd/system/$(APP_NAME).service"
-	@echo "Enable and start with: systemctl enable --now $(APP_NAME)"
+	@systemctl enable $(APP_NAME)
+	@systemctl restart $(APP_NAME)
+	@echo "Installed and started systemd service: $(APP_NAME) (enabled at boot)"
 
 uninstall-systemd:
 	@-systemctl disable --now $(APP_NAME) 2>/dev/null || true
@@ -183,9 +225,11 @@ uninstall-systemd:
 	@-systemctl daemon-reload 2>/dev/null || true
 
 install-openrc: install-service-account
-	@install -m 0755 deploy/openrc/$(APP_NAME) /etc/init.d/$(APP_NAME)
-	@echo "Installed OpenRC script: /etc/init.d/$(APP_NAME)"
-	@echo "Enable and start with: rc-update add $(APP_NAME) default && rc-service $(APP_NAME) start"
+	@$(SERVICE_SED) deploy/openrc/$(APP_NAME) > /etc/init.d/$(APP_NAME)
+	@chmod 0755 /etc/init.d/$(APP_NAME)
+	@rc-update add $(APP_NAME) default
+	@rc-service $(APP_NAME) restart
+	@echo "Installed and started OpenRC service: $(APP_NAME) (enabled at boot)"
 
 uninstall-openrc:
 	@-rc-service $(APP_NAME) stop 2>/dev/null || true
@@ -193,9 +237,12 @@ uninstall-openrc:
 	@rm -f /etc/init.d/$(APP_NAME)
 
 install-plist: install-bin
-	@install -m 0644 deploy/launchd/$(LAUNCHD_PLIST) $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)
-	@echo "Installed launchd plist: $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)"
-	@echo "Load with: sudo launchctl load -w $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)"
+	@install -d -m 0755 $(LAUNCHD_DIR)
+	@$(SERVICE_SED) deploy/launchd/$(LAUNCHD_PLIST) > $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)
+	@chmod 0644 $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)
+	@-launchctl unload -w $(LAUNCHD_DIR)/$(LAUNCHD_PLIST) 2>/dev/null || true
+	@launchctl load -w $(LAUNCHD_DIR)/$(LAUNCHD_PLIST)
+	@echo "Installed and loaded launchd plist: $(LAUNCHD_DIR)/$(LAUNCHD_PLIST) (RunAtLoad enabled)"
 
 uninstall-plist:
 	@-launchctl unload -w $(LAUNCHD_DIR)/$(LAUNCHD_PLIST) 2>/dev/null || true
