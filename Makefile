@@ -31,7 +31,7 @@ LAUNCHD_PLIST := com.chatgpt2api.server.plist
 
 .PHONY: help tools build web backend backend-only dev-backend dev-web \
 	test test-backend test-web lint tidy package clean \
-	install-bin uninstall-bin \
+	install-bin uninstall-bin install-service-account \
 	install-systemd uninstall-systemd \
 	install-openrc uninstall-openrc \
 	install-plist uninstall-plist
@@ -140,7 +140,38 @@ install-bin:
 uninstall-bin:
 	@rm -f $(INSTALL_BIN)
 
-install-systemd: install-bin
+install-service-account: install-bin
+	@set -euo pipefail; \
+	group_exists() { getent group "$$1" >/dev/null 2>&1 || grep -q "^$$1:" /etc/group; }; \
+	user_exists() { id -u "$$1" >/dev/null 2>&1; }; \
+	if ! group_exists $(APP_NAME); then \
+		if command -v groupadd >/dev/null 2>&1; then \
+			groupadd --system $(APP_NAME) 2>/dev/null || groupadd $(APP_NAME); \
+		elif command -v addgroup >/dev/null 2>&1; then \
+			addgroup -S $(APP_NAME); \
+		else \
+			echo "Cannot create group $(APP_NAME): groupadd/addgroup not found" >&2; exit 1; \
+		fi; \
+	fi; \
+	group_exists $(APP_NAME) || { echo "Failed to create group $(APP_NAME)" >&2; exit 1; }; \
+	if ! user_exists $(APP_NAME); then \
+		if [ -x /usr/sbin/nologin ]; then nologin=/usr/sbin/nologin; \
+		elif [ -x /sbin/nologin ]; then nologin=/sbin/nologin; \
+		else nologin=/bin/false; fi; \
+		if command -v useradd >/dev/null 2>&1; then \
+			useradd --system --gid $(APP_NAME) --home-dir $(DATA_DIR) --shell "$$nologin" --no-create-home $(APP_NAME); \
+		elif command -v adduser >/dev/null 2>&1; then \
+			adduser -S -D -H -h $(DATA_DIR) -s "$$nologin" -G $(APP_NAME) $(APP_NAME); \
+		else \
+			echo "Cannot create user $(APP_NAME): useradd/adduser not found" >&2; exit 1; \
+		fi; \
+	fi; \
+	user_exists $(APP_NAME) || { echo "Failed to create service user $(APP_NAME)" >&2; exit 1; }; \
+	chown -R $(APP_NAME):$(APP_NAME) $(DATA_DIR) $(LOG_DIR) $(ETC_DIR)/.env; \
+	chmod 0600 $(ETC_DIR)/.env; \
+	echo "Service account ready: $(APP_NAME)"
+
+install-systemd: install-service-account
 	@install -m 0644 deploy/systemd/$(APP_NAME).service /etc/systemd/system/$(APP_NAME).service
 	@systemctl daemon-reload
 	@echo "Installed systemd unit: /etc/systemd/system/$(APP_NAME).service"
@@ -151,7 +182,7 @@ uninstall-systemd:
 	@rm -f /etc/systemd/system/$(APP_NAME).service
 	@-systemctl daemon-reload 2>/dev/null || true
 
-install-openrc: install-bin
+install-openrc: install-service-account
 	@install -m 0755 deploy/openrc/$(APP_NAME) /etc/init.d/$(APP_NAME)
 	@echo "Installed OpenRC script: /etc/init.d/$(APP_NAME)"
 	@echo "Enable and start with: rc-update add $(APP_NAME) default && rc-service $(APP_NAME) start"

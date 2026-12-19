@@ -89,4 +89,6 @@ sudo make install-plist
 sudo launchctl load -w /Library/LaunchDaemons/com.chatgpt2api.server.plist
 ```
 
+Linux 服务安装目标会自动创建 `chatgpt2api` 系统用户和组，并修正数据目录、日志目录与 `.env` 的归属。
+
 详细构建、配置、备份与运维步骤请参阅 [docs/deployment.md](./docs/deployment.md) 与 [docs/storage-architecture.md](./docs/storage-architecture.md)。

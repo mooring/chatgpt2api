@@ -56,6 +56,8 @@ chmod 600 /etc/chatgpt2api/.env
 
 ## 3. 原生服务管理（systemd / OpenRC / macOS plist）
 
+Linux 服务安装目标（`make install-systemd` / `make install-openrc`）会幂等创建无登录权限的系统用户和组 `chatgpt2api`，将 `DATA_DIR`、`LOG_DIR` 与 `.env`（权限保持 `0600`）归属到该用户，再以该非 root 用户运行服务；重复执行不会重复创建账号。单独执行 `make install-bin` 不创建服务账号。如需使用已有账号，请同步修改 systemd unit 的 `User` / `Group` 或通过 `/etc/conf.d/chatgpt2api` 覆盖 `CHATGPT2API_USER` / `CHATGPT2API_GROUP`，并自行保证目录和 `.env` 权限正确。
+
 ### 方式 A：Linux systemd
 
 模板位于 [`../deploy/systemd/chatgpt2api.service`](../deploy/systemd/chatgpt2api.service)：
@@ -99,3 +101,5 @@ sudo launchctl load -w /Library/LaunchDaemons/com.chatgpt2api.server.plist
 ```bash
 sudo bash deploy/install.sh --binary ./bin/chatgpt2api --service auto --port 3000 --auth-key your-strong-key
 ```
+
+安装脚本在 systemd / OpenRC 模式下同样会校验并创建 `chatgpt2api` 系统账号、修正目录与 `.env` 归属；账号创建或授权失败时会终止安装，不再静默忽略。

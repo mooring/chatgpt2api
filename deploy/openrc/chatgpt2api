@@ -25,6 +25,16 @@ depend() {
 }
 
 start_pre() {
+    if ! id -u "${CHATGPT2API_USER}" >/dev/null 2>&1; then
+        eerror "Service user not found: ${CHATGPT2API_USER}"
+        eerror "Create the system user/group or override CHATGPT2API_USER and CHATGPT2API_GROUP in /etc/conf.d/${RC_SVCNAME}"
+        return 1
+    fi
+    if ! getent group "${CHATGPT2API_GROUP}" >/dev/null 2>&1 && ! grep -q "^${CHATGPT2API_GROUP}:" /etc/group; then
+        eerror "Service group not found: ${CHATGPT2API_GROUP}"
+        eerror "Create the system user/group or override CHATGPT2API_USER and CHATGPT2API_GROUP in /etc/conf.d/${RC_SVCNAME}"
+        return 1
+    fi
     checkpath -d -o "${command_user}" -m 0755 "${CHATGPT2API_WORKDIR}"
     checkpath -d -o "${command_user}" -m 0755 "$(dirname "${CHATGPT2API_LOG}")"
     if [ ! -f "${CHATGPT2API_ENV_FILE}" ]; then

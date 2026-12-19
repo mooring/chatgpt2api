@@ -67,4 +67,6 @@ sudo make install-openrc
 sudo make install-plist
 ```
 
+Linux service install targets create the `chatgpt2api` system user and group and fix ownership of the data directory, log directory, and `.env`.
+
 See [docs/deployment.md](./docs/deployment.md) and [docs/README.md](./docs/README.md) for full instructions.
