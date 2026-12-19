@@ -26,24 +26,22 @@
 4. 跨页面、跨存储、并发、安全或发布前改动执行完整回归。
 5. 用户可见布局改动执行真实浏览器桌面和手机端检查。
 
-常用命令以仓库当前脚本为准：
+常用命令以根目录 `Makefile` 为准：
 
-```powershell
-# Backend
-python -m pytest
+```bash
+# 后端检查与测试
+make lint
+make test-backend
 
-# Console
-Set-Location web-vue
-npm run test:runtime
-npm run build
+# 前端构建与嵌入式单二进制构建
+make web
+make build
 
 # Nanocat, in D:\nanocat
 npm run check
 npm run build
 npm run test:e2e
 ```
-
-如果当前环境使用 `uv` 或隔离目录，可替换 Python 启动方式，但不得改变测试发现范围。
 
 ## 功能和界面验收
 

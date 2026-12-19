@@ -1,0 +1,57 @@
+{
+  "name": "chatgpt2api-console",
+  "private": true,
+  "version": "3.2.11",
+  "type": "module",
+  "scripts": {
+    "dev": "bunx --bun vite",
+    "icons:generate": "bun scripts/generate-local-icons.mjs",
+    "icons:check": "bun scripts/generate-local-icons.mjs --check",
+    "clean:dist": "bun -e \"import fs from 'node:fs'; fs.rmSync('dist',{recursive:true,force:true})\"",
+    "build": "bun run icons:check && bun run clean:dist && bunx tsc --noEmit && bunx --bun vite build",
+    "test:runtime": "bun tests/local-icons-runtime.mjs && bun tests/log-selection-runtime.mjs && bun tests/log-detail-runtime.mjs && bun tests/monitor-detail-runtime.mjs && bun tests/logs-overlay-contract.mjs && bun tests/operation-progress-runtime.mjs && bun tests/gallery-operation-runtime.mjs && bun tests/gallery-lightbox-contract.mjs && bun tests/settings-operation-runtime.mjs && bun tests/router-contract-runtime.mjs && bun tests/session-contract-runtime.mjs && bun tests/model-catalog-runtime.mjs && bun tests/page-query-runtime.mjs && bun tests/release-ui-runtime.mjs && bun tests/studio-search-skill-runtime.mjs && bun tests/focus-loop-runtime.mjs && bun tests/clipboard-runtime.mjs && bun tests/public-download-runtime.mjs && bun tests/account-management-runtime.mjs && bun tests/remote-account-import-panel-contract.mjs && bun tests/studio-recent-file-tasks-runtime.mjs && bun tests/studio-task-runtime.mjs && bun tests/proxy-node-import-runtime.mjs",
+    "preview": "bunx --bun vite preview"
+  },
+  "devDependencies": {
+    "@iconify-json/lucide": "^1.2.121",
+    "@iconify/vue": "^5.0.0",
+    "@types/js-beautify": "^1.14.3",
+    "@types/markdown-it": "^14.1.2",
+    "autoprefixer": "^10.4.23",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^3.4.19",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.2"
+  },
+  "dependencies": {
+    "@vitejs/plugin-vue": "^6.0.6",
+    "axios": "^1.15.0",
+    "highlight.js": "^11.11.1",
+    "js-beautify": "^1.15.4",
+    "markdown-it": "^14.2.0",
+    "nanocat-ui": "0.1.10",
+    "pinia": "^3.0.4",
+    "vue": "^3.5.41",
+    "vue-router": "^4.6.4",
+    "vue-virtual-scroller": "^2.0.0-beta.8"
+  },
+  "overrides": {
+    "micromatch": {
+      "picomatch": "2.3.2"
+    },
+    "anymatch": {
+      "picomatch": "2.3.2"
+    },
+    "vite": {
+      "picomatch": "4.0.4",
+      "tinyglobby": {
+        "picomatch": "4.0.4"
+      }
+    },
+    "sucrase": {
+      "tinyglobby": {
+        "picomatch": "4.0.4"
+      }
+    }
+  }
+}

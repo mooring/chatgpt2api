@@ -114,7 +114,7 @@ The revisioned, merged view of prompt items and prompt-source health exposed to 
 _Avoid_: Prompt source cache file
 
 **Application Database**:
-The configured SQLite or PostgreSQL database shared by durable structured control-plane repositories. Sharing the physical database does not merge their domain ownership or transaction boundaries.
+The configured SQLite3, PostgreSQL, or MySQL database shared by durable structured control-plane repositories via GORM. Sharing the physical database does not merge their domain ownership or transaction boundaries.
 _Avoid_: Generic JSON document dump, Image Asset storage, process memory
 
 **Account Repository**:

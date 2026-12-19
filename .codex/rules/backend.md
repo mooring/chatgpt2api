@@ -2,11 +2,11 @@
 
 ## 分层职责
 
-- `api/` 负责 HTTP 鉴权、输入解析、状态码和调用领域 Module，不复制领域规则。
-- `contracts/` 负责稳定的输入、输出和展示投影；字段含义必须由契约测试固定。
-- `services/` 负责领域行为、编排、状态转换和操作结果。
-- `repository/` 与 `services/storage/` 作为持久化 Adapter，不向页面泄漏存储细节。
-- 配置默认值、约束和运行时解析应从一个规范 Module 派生，不能维护多份漂移规则。
+- `src/backend/internal/api/` 负责 HTTP 鉴权、输入解析、状态码和调用领域 Module，不复制领域规则。
+- `src/backend/internal/domain/` 负责领域行为、编排、状态转换、业务投影与独立 GORM Repository。
+- `src/backend/internal/database/` 负责 SQLite3 / PostgreSQL / MySQL 三库连接池、DSN 归一化、跨进程迁移锁与统一 Schema 模型。
+- `src/backend/internal/protocol/` 与 `src/backend/internal/upstream/` 负责 OpenAI/Anthropic 协议翻译与外部上游适配器。
+- `src/backend/internal/config/` 仅负责 CLI `--env-file` 基础设施启动配置；业务配置统一由 `domain/settings` 持久化并经 Web 界面修改。
 
 ## 业务投影
 
@@ -32,9 +32,8 @@
 - 路径安全、资源所有权和公开资产规则集中在拥有存储的 Module 内，不能在多个调用者复制。
 - 不在日志、异常、测试快照或操作事件中输出 Access Token、Refresh Token、User Key 和敏感配置。
 
-## Python 变更
+## Go 变更
 
-- 需要回归时，在 Git 忽略的本地 `tests/` 中补充或修改覆盖公共 Interface 的测试；测试源码不纳入提交。
-- 新增生产文件后确认它被 Git 跟踪，并检查所有导入在干净工作区可用。
-- 不向已弃用的 `test/` 目录新增测试；测试入口以 `pyproject.toml` 的 `testpaths` 为准。
-- 修改公共契约、设置、持久化或并发时，先运行针对性测试，再运行完整 Python 测试。
+- 所有后端源码位于 `src/backend/`，通过根目录 `Makefile` 管理构建（`make backend` / `make build`）、检查（`make lint`）和测试（`make test-backend`）。
+- 后端单元测试与集成测试放在对应 Go package 内的 `*_test.go` 中；编译与测试需启用 `CGO_ENABLED=1`（SQLite3 使用 `mattn/go-sqlite3`）。
+- 修改公共契约、设置、持久化或并发时，运行 `make lint && make test-backend` 验证全部测试通过。

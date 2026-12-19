@@ -2,6 +2,12 @@
 
 ## Unreleased
 
++ [新增] 后端完整重构为模块化 Go 服务（`src/backend/`，`net/http` + `chi` + `GORM`），前端迁移至 `src/web/` 并默认通过 `go:embed` 嵌入单一二进制（支持 `--web-dir` / `CHATGPT2API_WEB_DIR` 覆盖）。
++ [新增] 根目录 `Makefile` 统一管理前后端构建、检查、测试、打包与服务安装；新增 `systemd`、`OpenRC`、macOS `launchd (.plist)` 三套原生服务管理模板。
++ [新增] 支持 CLI 参数 `--env-file` / `-e` 指定 `.env` 基础设施启动配置，其余业务配置统一由 Web 界面管理并入库。
++ [新增] 应用数据库通过 GORM 同时支持 SQLite3（CGO `mattn/go-sqlite3`）、PostgreSQL 与 MySQL 三种数据库，采用全新 Go Schema。
++ [优化] 图像处理与加密备份全部改为纯 Go 实现（Lanczos3/Catmull-Rom 缩放、格式转换、缩略图、SVG 校验、OpenSSL 兼容 AES-256-CBC 加密），彻底移除 Python 代码/脚本、Node 运行时图片脚本、Docker 部署与在线更新功能。
+
 ## 3.2.11 - 2026-11-30
 
 + [修复] 账号 Access Token 不再受 2048 字符列长度限制；已有数据库会执行版本化结构迁移，摘要索引仅用于查找候选项，账号身份仍按完整 Token 比较。

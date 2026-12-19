@@ -1,59 +1,39 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-web_dist
-# Virtual environments
-.venv
-.idea
-data
-config.json
-config.local*.json
-edit
+# Go & binary build artifacts
+/bin/
+/dist/
+/build/
+src/backend/internal/webui/dist/*
+!src/backend/internal/webui/dist/.gitkeep
 
-docker-compose-local.yml
+# Frontend build & dependencies
+src/web/node_modules/
+src/web/dist/
+src/web/tests/
 
-.claude/settings.local.json
-
-# Environment variables
+# Local runtime data & environment files
 .env
 .env.local
-
-# Database files
+data/
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 
-# Git cache
-git_cache/
+# IDE & tooling
+.idea/
+.vscode/
+.claude/settings.local.json
 .codegraph/
 .codegraph-*/
-
-# 调试/测试输出目录
 .codex/run-logs/
 .codex_tmp/
 .playwright-mcp/
+.playwright-cli/
+
+# Logs & temporary outputs
 /logs/
 *.log
 /logs.jsonl
-runtime/
-loginwithpassword_*/
-logwithemailverifycode_*/
-test_batch_output/
-/test-isolated/
-/test-run2/
 /output/
-
-# 本地实验、测试源码和生成物
-skills/
-standalone/
-test/
-tests/
-web-vue/tests/
-scripts/test_*.py
-scripts/image_upscale/node_modules/
-web/
-.playwright-cli/
+/test-isolated/

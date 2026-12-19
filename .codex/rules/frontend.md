@@ -2,7 +2,7 @@
 
 ## 职责和数据流
 
-- `web-vue/src/api/` 是后端契约的传输 Adapter，负责请求、类型和必要的兼容解析，不拥有业务分类。
+- `src/web/src/api/` 是后端契约的传输 Adapter，负责请求、类型和必要的兼容解析，不拥有业务分类。
 - 页面与同目录 runtime 负责筛选、草稿、选择、弹窗、轮询、保留快照和响应式布局。
 - 页面直接渲染后端的 label、tone、status、diagnostics、capabilities、next actions 和 action events，不根据文本或原始字段二次分类或反算命令。
 - 更改业务含义时先完善后端投影；不在 Vue 中先拼接临时规则再复制到其他页面。
@@ -48,4 +48,4 @@
 - 保持 TypeScript 类型收敛；避免 `any`、重复状态和未消费的返回值。
 - 图标使用项目统一入口；生成文件必须通过生成脚本更新和校验，直接依赖需在 `package.json` 声明。
 - 新文案使用中文并保持简洁；命令、状态和帮助说明不能互相重复。
-- 修改 runtime 时可在 Git 忽略的本地 `web-vue/tests/*.mjs` 中补充真实 Interface 和状态转换回归；测试源码不纳入提交。
+- 修改 runtime 时可在 Git 忽略的本地 `src/web/tests/*.mjs` 中补充真实 Interface 和状态转换回归；测试源码不纳入提交。

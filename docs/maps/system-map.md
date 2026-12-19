@@ -3,63 +3,53 @@
 Status: current
 
 This map describes the current system boundaries. Domain terms and ownership are
-defined by [`../../CONTEXT.md`](../../CONTEXT.md); this document only maps those
-terms to the current code.
+defined by [`../../CONTEXT.md`](../../CONTEXT.md); this document maps those
+terms to the current Go backend and Vue console.
 
 ## Runtime context
 
 ```mermaid
 flowchart LR
-    Client["OpenAI-compatible client"] --> PublicAPI["Public API<br/>api/ai.py"]
-    Browser["Vue control panel"] --> ControlAPI["Control API<br/>api/accounts.py · api/system.py · api/image_tasks.py · api/prompts.py"]
-    PublicAPI --> Domain["Domain and protocol services"]
+    Client["OpenAI / Anthropic client"] --> PublicAPI["Public API<br/>src/backend/internal/api/ai.go"]
+    Browser["Vue control panel (go:embed or --web-dir)"] --> ControlAPI["Control API<br/>src/backend/internal/api/{accounts,system,image_tasks,prompts}.go"]
+    PublicAPI --> Domain["Go domain & protocol services<br/>src/backend/internal/{domain,protocol}"]
     ControlAPI --> Domain
-    Domain --> Upstream["ChatGPT Web upstream"]
-    Domain --> AppDB["Application Database<br/>SQLite or PostgreSQL"]
-    Domain --> TaskFiles["Image Task and update-task JSON"]
-    Domain --> Assets["Image and editable-file assets<br/>local filesystem and optional WebDAV"]
-    Domain --> Live["Process memory<br/>Active Requests and live operations"]
+    Domain --> Upstream["ChatGPT Web & OAuth upstream<br/>src/backend/internal/upstream"]
+    Domain --> AppDB["Application Database (GORM)<br/>SQLite3 / PostgreSQL / MySQL"]
+    Domain --> TaskFiles["Image Task JSON<br/>data/image_tasks.json"]
+    Domain --> Assets["Image & editable-file assets<br/>local filesystem and optional WebDAV"]
+    Domain --> Live["Process memory<br/>Active Requests & host metrics"]
     Nanocat["nanocat-ui package"] --> Browser
 ```
 
-[`../../api/app.py`](../../api/app.py) assembles the backend routers. The Vue
-router in [`../../web-vue/src/router/routes.ts`](../../web-vue/src/router/routes.ts)
-assembles the browser routes.
+[`../../src/backend/cmd/chatgpt2api/main.go`](../../src/backend/cmd/chatgpt2api/main.go)
+loads bootstrap `.env` settings (`--env-file` / `-e`) and starts the single Go
+binary. [`../../src/backend/internal/api/router.go`](../../src/backend/internal/api/router.go)
+assembles all HTTP routers and serves the embedded [`../../src/web/`](../../src/web/)
+Vue SPA.
 
 ## Authority boundaries
 
 | Concern | Authoritative owner | Consumers |
 | --- | --- | --- |
 | Domain language and relationships | [`../../CONTEXT.md`](../../CONTEXT.md) | Backend, frontend, current docs, and PRDs |
-| Business state, capability, diagnostics, and action results | Backend domain services and projection services | API contracts and Vue adapters |
-| Public request/response shape | FastAPI contracts under `api/` | External clients and `web-vue/src/api/` |
-| Drafts, selection, loading, overlays, layout, and scrolling | The owning Vue page or page-private runtime | Page components |
+| Business state, capability, diagnostics, and action results | Go domain services under `src/backend/internal/domain/` | API handlers and `src/web/src/api/` |
+| Public request/response shape | HTTP handlers under `src/backend/internal/api/` | External clients and `src/web/src/api/` |
+| Drafts, selection, loading, overlays, layout, and scrolling | Owning Vue page under `src/web/src/views/` | Page components |
 | Generic controls, overlays, tokens, and interaction primitives | `nanocat-ui` | Vue product pages |
-| Product navigation, charts, workflows, and responsive composition | `chatgpt2api/web-vue` | Control-panel users |
-
-The backend does not own browser layout, and the frontend does not reconstruct
-backend business meaning from raw fields or error text.
+| Build, test, packaging, and OS service installation | Root [`../../Makefile`](../../Makefile) and `deploy/{systemd,openrc,launchd}` | Operators and CI |
 
 ## Persistence boundaries
 
 | State | Current store | Owner |
 | --- | --- | --- |
-| Upstream Accounts and User Keys | Application Database | Account Repository through `DatabaseStorageBackend` |
-| Settings, Proxy Groups, Account Groups, remote-import configuration, Call Records, dashboard aggregates, Prompt Library snapshots, coordination state, and Editable File Tasks | Separate repositories in the Application Database | Their domain services and repository interfaces |
-| Image Tasks | `data/image_tasks.json` | `ImageTaskService` |
-| Image Assets and gallery catalogue | Local files and optional WebDAV plus `data/image_index.json` | `ImageStorageService` |
-| Editable File Assets | Published and staging filesystem directories | `EditableFileTaskService` |
-| Active Requests and live operation counters | Process memory | `RealtimeMonitorService` |
-| Online-update task progress | `data/update_task.json` | `UpdateService` |
+| Upstream Accounts, Account Groups, and User Keys | Application Database (`upstream_accounts`, `account_groups`, `user_keys`) | `internal/domain/account`, `internal/domain/auth` |
+| System Settings, Proxy Groups/Defaults, Call Records, Dashboard Metrics, Prompt Library, Remote Imports, Coordination Leases, Backup/Retention Runs, Editable File Tasks | Separate tables in the Application Database (SQLite3 / PostgreSQL / MySQL) | Respective `internal/domain/*` services |
+| Image Tasks | `<DATA_DIR>/image_tasks.json` | `internal/domain/imagetask` |
+| Image Assets, thumbnails, tags, and gallery index | Local files + optional WebDAV + `<DATA_DIR>/image_index.json` & `image_tags.json` | `internal/domain/imagestorage` |
+| Editable File Assets | `<DATA_DIR>/files/{ppt,psd}/asset-*` | `internal/domain/editablefile` |
+| Active Requests and live host metrics | Process memory | `internal/domain/monitor` |
 | Studio conversation presentation state | Browser-local storage | Studio conversation runtimes |
 
-One physical Application Database does not create one generic repository or one
-transaction boundary. Image Assets, Image Tasks, gallery files, and live
-monitoring remain outside it, as accepted by
-[`../adr/0004-use-one-application-database-with-domain-repositories.md`](../adr/0004-use-one-application-database-with-domain-repositories.md).
-
-## Detailed maps
-
-- [`backend-map.md`](backend-map.md): router, service, repository, and projection ownership
-- [`frontend-map.md`](frontend-map.md): routes, page runtimes, API adapters, and UI boundaries
-- [`critical-flows.md`](critical-flows.md): account import, image tasks, observability, dashboard, and online update
+See [`../adr/0005-go-backend-binary-deployment-and-tri-database.md`](../adr/0005-go-backend-binary-deployment-and-tri-database.md)
+for the Go rewrite, binary deployment, and tri-database decisions.

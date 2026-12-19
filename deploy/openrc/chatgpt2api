@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+
+name="chatgpt2api"
+description="ChatGPT2API Go Server"
+
+: ${CHATGPT2API_BIN:="/usr/local/bin/chatgpt2api"}
+: ${CHATGPT2API_ENV_FILE:="/etc/chatgpt2api/.env"}
+: ${CHATGPT2API_USER:="chatgpt2api"}
+: ${CHATGPT2API_GROUP:="chatgpt2api"}
+: ${CHATGPT2API_WORKDIR:="/var/lib/chatgpt2api"}
+: ${CHATGPT2API_LOG:="/var/log/chatgpt2api/chatgpt2api.log"}
+
+command="${CHATGPT2API_BIN}"
+command_args="--env-file ${CHATGPT2API_ENV_FILE}"
+command_user="${CHATGPT2API_USER}:${CHATGPT2API_GROUP}"
+directory="${CHATGPT2API_WORKDIR}"
+supervisor="supervise-daemon"
+output_log="${CHATGPT2API_LOG}"
+error_log="${CHATGPT2API_LOG}"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    checkpath -d -o "${command_user}" -m 0755 "${CHATGPT2API_WORKDIR}"
+    checkpath -d -o "${command_user}" -m 0755 "$(dirname "${CHATGPT2API_LOG}")"
+    if [ ! -f "${CHATGPT2API_ENV_FILE}" ]; then
+        eerror "Configuration file not found: ${CHATGPT2API_ENV_FILE}"
+        return 1
+    fi
+}

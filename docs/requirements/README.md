@@ -29,6 +29,7 @@ requirements may move to `archive/` after links and this index are updated.
 
 ## Active requirements
 
+- [`0003-go-rewrite-and-binary-deployment.md`](0003-go-rewrite-and-binary-deployment.md) — Go backend rewrite, `src/` module layout, tri-database support, and binary-only deployment (`pending-verification`).
 - [`0002-account-memory-controls.md`](0002-account-memory-controls.md) — memory
   state filtering and single/batch controls (`pending-verification`).
 - [`0001-image-gif-output.md`](0001-image-gif-output.md) — GIF/SVG output and

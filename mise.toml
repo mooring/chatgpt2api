@@ -1,0 +1,42 @@
+[tools]
+go = "1.27"
+bun = "1.4"
+
+[env]
+CGO_ENABLED = "1"
+
+[tasks.build]
+description = "Build frontend with Bun and embed into Go binary"
+run = "make build"
+
+[tasks.web]
+description = "Build Vue frontend with Bun"
+run = "make web"
+
+[tasks.backend]
+description = "Compile Go binary with embedded frontend"
+run = "make backend"
+
+[tasks.dev-backend]
+description = "Run Go backend locally"
+run = "make dev-backend"
+
+[tasks.dev-web]
+description = "Run Vue dev server with Bun"
+run = "make dev-web"
+
+[tasks.test]
+description = "Run backend and frontend tests"
+run = "make test"
+
+[tasks.lint]
+description = "Run Go vet and gofmt checks"
+run = "make lint"
+
+[tasks.package]
+description = "Build release tarball and SHA256 checksum"
+run = "make package"
+
+[tasks.clean]
+description = "Clean build artifacts"
+run = "make clean"
