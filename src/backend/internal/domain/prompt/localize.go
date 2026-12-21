@@ -108,6 +108,10 @@ func (s *Service) localizeItemImages(ctx context.Context, items []PromptItem, re
 		return 0, 0
 	}
 	for i := range items {
+		// Retry a previously failed download from its recorded source.
+		if items[i].Preview == "" && isRemoteURL(items[i].PreviewSource) {
+			items[i].Preview = items[i].PreviewSource
+		}
 		items[i].Preview = resolvePreviewURL(items[i].Preview, baseURL)
 		for j := range items[i].ReferenceImageURLs {
 			items[i].ReferenceImageURLs[j] = resolvePreviewURL(items[i].ReferenceImageURLs[j], baseURL)
