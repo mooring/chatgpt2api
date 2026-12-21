@@ -52,6 +52,19 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 		_, _ = w.Write(data)
 	})
 
+	// Permanent prompt preview images downloaded at prompt-source sync time.
+	r.Get("/prompt-images/*", func(w http.ResponseWriter, r *http.Request) {
+		data, ct, err := d.Prompt.ReadPromptImage(chi.URLParam(r, "*"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusNotFound, "图片不存在")
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+
 	r.Get("/image-thumbnails/*", func(w http.ResponseWriter, r *http.Request) {
 		rel := chi.URLParam(r, "*")
 		data, ct, err := d.ImageStorage.ReadThumbnail(r.Context(), rel)

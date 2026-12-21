@@ -235,6 +235,7 @@ type PromptSource struct {
 	UpstreamURL  string `gorm:"type:varchar(1024)"`
 	LastStatus   string `gorm:"type:varchar(32);not null;default:'idle'"`
 	LastError    string `gorm:"type:text"`
+	LastMessage  string `gorm:"type:text"`
 	ItemCount    int    `gorm:"not null;default:0"`
 	LastSyncedAt *time.Time
 	SnapshotJSON string    `gorm:"type:longtext"`

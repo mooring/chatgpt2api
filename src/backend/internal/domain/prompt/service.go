@@ -44,6 +44,7 @@ type PromptItem struct {
 	Prompt             string   `json:"prompt"`
 	Description        string   `json:"description"`
 	Preview            string   `json:"preview"`
+	PreviewSource      string   `json:"preview_source,omitempty"`
 	Link               string   `json:"link"`
 	Author             string   `json:"author"`
 	Category           string   `json:"category"`
@@ -78,19 +79,29 @@ type PromptSourceView struct {
 
 type fetchFunc func(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, proxyURL string, skipSSLVerify bool) ([]byte, string, error)
 
+type fetchImageFunc func(ctx context.Context, rawURL, referer string) ([]byte, string, error)
+
 type Service struct {
 	db           *gorm.DB
+	dataDir      string
 	bundledItems []PromptItem
 	mu           sync.Mutex
 	fetchMs      map[string]int64
 	fetch        fetchFunc
+	fetchImage   fetchImageFunc
 }
 
-func NewService(db *gorm.DB) (*Service, error) {
+func NewService(db *gorm.DB, dataDir ...string) (*Service, error) {
 	s := &Service{
 		db:      db,
 		fetchMs: make(map[string]int64),
 		fetch:   tlsclient.FetchBounded,
+		fetchImage: func(ctx context.Context, rawURL, referer string) ([]byte, string, error) {
+			return tlsclient.FetchBrowserImage(ctx, rawURL, referer, 20<<20, 30*time.Second, "")
+		},
+	}
+	if len(dataDir) > 0 {
+		s.dataDir = dataDir[0]
 	}
 	s.parseBundled()
 	if err := s.ensureDefaultSources(); err != nil {
@@ -400,7 +411,7 @@ func (s *Service) GetLibrary() map[string]any {
 			Cached:      cached,
 			SyncState:   state,
 			SyncLabel:   label,
-			SyncMessage: r.LastError,
+			SyncMessage: syncMessageOf(r),
 			SyncTone:    tone,
 			LastSyncAt:  lastSync,
 			LastError:   r.LastError,
@@ -549,12 +560,24 @@ func (s *Service) refreshOneRow(ctx context.Context, row *database.PromptSource)
 		return
 	}
 
+	localized, failed := s.localizeItemImages(ctx, items, row.Homepage)
 	snap, _ := json.Marshal(items)
 	row.SnapshotJSON = string(snap)
 	row.ItemCount = len(items)
 	row.LastStatus = "synced"
 	row.LastError = ""
+	row.LastMessage = fmt.Sprintf("已同步 %d 条提示词，预览图本地化 %d 张", len(items), localized)
+	if failed > 0 {
+		row.LastMessage += fmt.Sprintf("，%d 张下载失败（下次同步重试）", failed)
+	}
 	row.LastSyncedAt = &now
 	row.UpdatedAt = now
 	_ = s.db.Save(row).Error
+}
+
+func syncMessageOf(r database.PromptSource) string {
+	if r.LastError != "" {
+		return r.LastError
+	}
+	return r.LastMessage
 }

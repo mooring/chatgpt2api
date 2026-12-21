@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ [新增] 同步提示词源时以浏览器式请求（浏览器请求头 + 来源页 Referer）把提示词预览图/参考图下载到本地 `data/prompt-images/` 永久保存（内容寻址去重、重复同步复用、不参与任何自动清理、纳入加密备份），展示改用本地地址 `/prompt-images/...` 不再引用网络图片；下载失败的图片不展示网络地址，下次同步自动重试，同步结果消息报告本地化/失败张数。
 + [安全] 外部图片/URL 拉取的 SSRF 校验补全 IANA 非公网特殊用途网段（CGNAT 100.64.0.0/10、198.18.0.0/15、文档网段、240.0.0.0/4、IPv6 特殊段等），并新增 SECURITY.md（同步自 basketikun/chatgpt2api v2.2.1）。
 + [新增] 参考图 URL 化：新增鉴权上传接口 `POST /api/uploads`（multipart，单文件 10MB，PNG/JPEG/WebP/GIF 魔数校验）与 `GET /api/uploads/{name}`，文件按内容 sha256 寻址存入数据目录 `uploads/<owner 哈希>/` 并去重，仅 owner 本人（管理员可读全部）可读，7 天 TTL 独立清理（启动时与保留清理调度执行，不受图片保留周期设置影响）。Studio 选图即上传，输入状态与对话历史只保存 `/api/uploads/...` URL（旧 dataUrl 历史兼容读取与展示），参考图展示经鉴权 fetch 转 blob URL；生图、对话、Responses/Messages 与文件任务入口均识别 `/api/uploads/` 前缀本地读文件（dataUrl 与外部 URL 兼容不变），图片任务持久化改存上传 URL 而非 base64（旧 base64 行兼容解析）。
 + [新增] 账号管理支持单个和批量清空官网聊天（上游 `PATCH /conversations` 隐藏全部会话）：行菜单与批量菜单均有入口，执行前二次确认并提示不可恢复，复用异步进度抽屉逐账号展示成功/失败；上游返回 401 时先用 Refresh Token 内联刷新 Access Token 并同号重试一次，刷新被明确拒绝才把账号标为异常。账号页自动刷新（切回页面/恢复可见）新增门控与节流：弹窗打开或操作进行中暂停自动刷新，关闭/结束后自动补刷，且两次自动刷新至少间隔 2 秒；手动刷新与筛选 reload 不受影响。

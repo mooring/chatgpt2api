@@ -180,7 +180,7 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	callLogSvc := calllog.NewService(db.GORM, settingsSvc)
 	metricsSvc := metrics.NewService(db, settingsSvc, accountSvc, monitorSvc)
 	metricsSvc.SetImageStorageStatsProvider(imgStorageSvc.StorageStats)
-	promptSvc, err := prompt.NewService(db.GORM)
+	promptSvc, err := prompt.NewService(db.GORM, cfg.DataDir)
 	if err != nil {
 		_ = imageDB.Close()
 		_ = db.Close()

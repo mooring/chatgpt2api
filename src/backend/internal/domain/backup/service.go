@@ -444,6 +444,7 @@ func (s *Service) buildArchive(ctx context.Context, cfg settings.Backup) ([]byte
 	}
 	if cfg.Include.Images {
 		_ = addDir("data/images", filepath.Join(s.dataDir, "images"))
+		_ = addDir("data/prompt-images", filepath.Join(s.dataDir, "prompt-images"))
 	}
 
 	if err := tw.Close(); err != nil {

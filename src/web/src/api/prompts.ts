@@ -12,6 +12,7 @@ export interface PromptLibraryItem {
   prompt: string
   description: string
   preview: string
+  preview_source?: string
   link: string
   author: string
   category: string
