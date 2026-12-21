@@ -29,6 +29,9 @@ requirements may move to `archive/` after links and this index are updated.
 
 ## Active requirements
 
+- [`0007-image-data-sqlite-database.md`](0007-image-data-sqlite-database.md) — image tasks and image catalog move to the dedicated `DATA_DIR/image_data.db` SQLite Image Database with one-time legacy JSON import (`pending-verification`).
+- [`0006-prompt-source-single-and-failed-sync.md`](0006-prompt-source-single-and-failed-sync.md) — per-source sync and failed-only retry for prompt sources, including pending summary accounting (`pending-verification`).
+- [`0005-image-cache-cleanup-period.md`](0005-image-cache-cleanup-period.md) — image retention period reuses `image_retention_hours`, with `0` as the default disabled state (`pending-verification`).
 - [`0004-operation-error-details.md`](0004-operation-error-details.md) — concrete operation error details in account, remote import, WebDAV sync, prompt source, and log deletion flows (`pending-verification`).
 - [`0003-go-rewrite-and-binary-deployment.md`](0003-go-rewrite-and-binary-deployment.md) — Go backend rewrite, `src/` module layout, tri-database support, and binary-only deployment (`pending-verification`).
 - [`0002-account-memory-controls.md`](0002-account-memory-controls.md) — memory

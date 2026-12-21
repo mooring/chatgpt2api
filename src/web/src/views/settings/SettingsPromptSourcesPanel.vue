@@ -15,6 +15,15 @@
         </p>
       </div>
       <div class="settings-prompt-sources-actions">
+        <Button
+          v-if="failedSourceCount > 0"
+          size="sm"
+          variant="outline"
+          :disabled="mutationBusy || loading"
+          @click="refreshFailed"
+        >
+          {{ refreshingFailed ? '同步中...' : `只同步失败项 (${failedSourceCount})` }}
+        </Button>
         <Button size="sm" variant="primary" :disabled="mutationBusy || loading" @click="refreshAll">
           {{ refreshing ? '更新中...' : '更新本地快照' }}
         </Button>
@@ -70,6 +79,15 @@
           </div>
 
           <div class="settings-prompt-source-actions">
+            <Button
+              v-if="!source.built_in"
+              size="xs"
+              variant="outline"
+              :disabled="mutationBusy"
+              @click="syncSource(source)"
+            >
+              {{ syncingSource(source) ? '同步中...' : '同步' }}
+            </Button>
             <Checkbox
               :model-value="source.enabled"
               :disabled="mutationBusy"
@@ -117,19 +135,30 @@ import { useSettingsPromptSourcesOperationRuntime } from '@/views/settings/setti
 
 const toast = useToast()
 const {
+  snapshot,
   sources,
   loading,
   loadError,
   mutationBusy,
   mutationAction,
+  mutationSourceId,
   loadPrompts,
   updatePromptSource,
   refreshPromptSources,
+  refreshPromptSource,
+  refreshFailedPromptSources,
 } = usePromptLibraryRuntime()
 const refreshing = computed(() => mutationAction.value === 'refresh-all')
+const refreshingFailed = computed(() => mutationAction.value === 'refresh-failed')
+const failedSourceCount = computed(() => snapshot.value?.source_error_count ?? 0)
+const syncingSource = (source: PromptSource) => (
+  mutationAction.value === 'refresh-source' && mutationSourceId.value === source.id
+)
 const promptSourcesOperation = useSettingsPromptSourcesOperationRuntime({
   sources,
   refreshSources: refreshPromptSources,
+  refreshSource: refreshPromptSource,
+  refreshFailedSources: refreshFailedPromptSources,
 })
 const operationProgress = promptSourcesOperation.operationProgress
 const closeOperationProgress = promptSourcesOperation.closeOperationProgress
@@ -149,6 +178,14 @@ async function toggleSource(source: PromptSource, enabled: boolean) {
 
 async function refreshAll() {
   await promptSourcesOperation.refreshAllSources()
+}
+
+async function refreshFailed() {
+  await promptSourcesOperation.refreshFailedSources()
+}
+
+async function syncSource(source: PromptSource) {
+  await promptSourcesOperation.refreshSingleSource(source)
 }
 
 onMounted(() => {

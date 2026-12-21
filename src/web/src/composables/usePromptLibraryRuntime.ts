@@ -14,7 +14,7 @@ import {
   promptSourceLabel,
 } from '@/lib/promptLibrary'
 
-type PromptMutationAction = '' | 'toggle-source' | 'refresh-all'
+type PromptMutationAction = '' | 'toggle-source' | 'refresh-all' | 'refresh-source' | 'refresh-failed'
 
 const snapshot = shallowRef<PromptLibraryView | null>(null)
 const loading = ref(false)
@@ -97,6 +97,14 @@ export function refreshPromptSources() {
   return mutatePromptLibrary('refresh-all', '', () => promptsApi.refreshSources())
 }
 
+export function refreshPromptSource(id: string) {
+  return mutatePromptLibrary('refresh-source', id, () => promptsApi.refreshSource(id))
+}
+
+export function refreshFailedPromptSources() {
+  return mutatePromptLibrary('refresh-failed', '', () => promptsApi.refreshFailedSources())
+}
+
 export function usePromptLibraryRuntime() {
   const keyword = ref('')
   const sourceFilter = ref(ALL_PROMPT_SOURCE)
@@ -162,5 +170,7 @@ export function usePromptLibraryRuntime() {
     loadPrompts: preloadPromptLibrary,
     updatePromptSource,
     refreshPromptSources,
+    refreshPromptSource,
+    refreshFailedPromptSources,
   }
 }

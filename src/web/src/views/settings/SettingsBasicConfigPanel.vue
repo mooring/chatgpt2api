@@ -21,9 +21,9 @@
           />
         </FormField>
 
-        <FormField label="图片自动清理">
+        <FormField label="图片自动清理周期">
           <template #label-extra>
-            <HelpTip text="自动删除多少小时前的本地图片。" />
+            <HelpTip text="单位小时，自动删除多少小时前的本地图片；0 表示不自动清理（默认）。" />
           </template>
           <SettingsNumberInput :field="imageRetentionHoursField" />
         </FormField>

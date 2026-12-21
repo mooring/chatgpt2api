@@ -8,7 +8,7 @@ status: accepted
 
 Deletion persists a tombstone containing an operation ID, expected generation, scope, and remote-delete intent before local or WebDAV deletion begins. Destructive work holds only the current asset lock, including while WebDAV is in flight. Preparation and catalog merge batches contain at most 16 assets. Final catalog removal and tombstone cleanup compare both operation ID and generation, so an interrupted old delete cannot remove or clear recovery state for a newer asset at the same path.
 
-The current catalog implementation remains JSON while mutation rules are consolidated. A database or other catalog adapter is considered only after callers no longer bypass the module; otherwise changing persistence would preserve the same split ownership and concurrency defects behind a new storage format.
+The catalog implementation was migrated from whole-file JSON to the dedicated SQLite Image Database at `DATA_DIR/image_data.db` (see requirement `docs/requirements/0007-image-data-sqlite-database.md`) after mutation rules were consolidated inside `ImageStorageService`; callers still must not bypass the module, because persistence format alone would preserve the same split ownership and concurrency defects.
 
 ## Consequences
 

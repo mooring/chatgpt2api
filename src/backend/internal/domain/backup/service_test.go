@@ -12,6 +12,7 @@ import (
 
 	"chatgpt2api/internal/database"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 )
 
 func TestOpenSSLEncryptDecryptRoundTrip(t *testing.T) {
@@ -45,13 +46,17 @@ func TestBuildArchiveIncludesEditableFilesAndImages(t *testing.T) {
 	defer db.Close()
 
 	settingsSvc, _ := settings.NewService(db.GORM)
-	svc := NewService(db, dataDir, settingsSvc)
+	imageDB, err := imagedb.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc := NewService(db, imageDB, dataDir, settingsSvc)
 
 	_ = os.MkdirAll(filepath.Join(dataDir, "files", "ppt"), 0o755)
 	_ = os.WriteFile(filepath.Join(dataDir, "files", "ppt", "deck.pptx"), []byte("pptx-data"), 0o644)
 	_ = os.MkdirAll(filepath.Join(dataDir, "images", "2026-12-07"), 0o755)
 	_ = os.WriteFile(filepath.Join(dataDir, "images", "2026-12-07", "pic.png"), []byte("png-data"), 0o644)
-	_ = os.WriteFile(filepath.Join(dataDir, "image_tasks.json"), []byte("[]"), 0o644)
 
 	cfg := settings.Backup{
 		Include: settings.BackupInclude{
@@ -84,7 +89,7 @@ func TestBuildArchiveIncludesEditableFilesAndImages(t *testing.T) {
 	}
 	for _, want := range []string{
 		"data/application-database.sqlite3",
-		"data/image_tasks.json",
+		"data/image-data.sqlite3",
 		"data/files/ppt/deck.pptx",
 		"data/images/2026-12-07/pic.png",
 	} {

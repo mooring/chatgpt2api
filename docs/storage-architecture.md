@@ -31,6 +31,10 @@ Status: current
 
 启动初始化时通过跨进程锁执行版本化 Schema 迁移（SQLite `BEGIN IMMEDIATE`、PostgreSQL `pg_advisory_xact_lock`、MySQL `GET_LOCK`），迁移记录保存在 `schema_migrations`。
 
+## Image Database
+
+图片任务与图片资产目录不进入 Application Database，而是落在固定的 `<DATA_DIR>/image_data.db`（SQLite，`internal/imagedb` 包独占访问，含 `image_assets`、`image_tags`、`image_tasks`、`image_db_meta` 四张表）。首次启动时若存在旧版 `image_tasks.json` / `image_index.json` / `image_tags.json`，会通过 `image_db_meta` 标记做一次性导入。备份时以 `VACUUM INTO` 生成 `data/image-data.sqlite3` 快照（可选剔除任务表）。
+
 ## R2 加密备份快照
 
 内置 Cloudflare R2 备份使用纯 Go OpenSSL 兼容 AES-256-CBC（PBKDF2-SHA256）加密，不依赖宿主机 `openssl` 命令，并针对三种数据库生成一致性快照：

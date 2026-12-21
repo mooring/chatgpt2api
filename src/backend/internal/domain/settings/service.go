@@ -214,7 +214,7 @@ func DefaultValues() Values {
 		},
 		BaseURL:                            "",
 		RefreshAccountIntervalMinute:       5,
-		ImageRetentionHours:                24,
+		ImageRetentionHours:                0,
 		LogRetentionHours:                  24,
 		ConsoleRequestTimeoutSecs:          600,
 		ImagePollTimeoutSecs:               60,
@@ -528,8 +528,8 @@ func validateValues(v *Values) error {
 	if v.RefreshAccountIntervalMinute < 1 {
 		return fmt.Errorf("%w: refresh_account_interval_minute must be >= 1", ErrValidation)
 	}
-	if v.ImageRetentionHours < 1 {
-		return fmt.Errorf("%w: image_retention_hours must be >= 1", ErrValidation)
+	if v.ImageRetentionHours < 0 {
+		return fmt.Errorf("%w: image_retention_hours must be >= 0", ErrValidation)
 	}
 	if v.LogRetentionHours < 1 {
 		return fmt.Errorf("%w: log_retention_hours must be >= 1", ErrValidation)
@@ -709,7 +709,7 @@ func buildFieldMetadata(v Values) map[string]FieldMetadata {
 		"image_retention_hours": {
 			Source:  src(v.ImageRetentionHours == def.ImageRetentionHours),
 			Default: def.ImageRetentionHours,
-			Min:     1,
+			Min:     0,
 			Unit:    strPtr("hours"),
 			Options: []string{},
 		},

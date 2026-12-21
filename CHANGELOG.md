@@ -7,7 +7,10 @@
 + [新增] 支持 CLI 参数 `--env-file` / `-e` 指定 `.env` 基础设施启动配置，其余业务配置统一由 Web 界面管理并入库。
 + [新增] 应用数据库通过 GORM 同时支持 SQLite3（CGO `mattn/go-sqlite3`）、PostgreSQL 与 MySQL 三种数据库，采用全新 Go Schema。
 + [新增] `make install` 自动检测当前系统的服务管理器（systemd / OpenRC / macOS launchd），安装对应服务并启用开机自启；首次安装会生成随机 `CHATGPT2API_AUTH_KEY` 写入 `.env`，各平台安装目标会直接启动服务。
++ [新增] 图片任务与图片目录（索引、标签）迁移到独立的 SQLite 数据库 `<DATA_DIR>/image_data.db`，逐行持久化并在首次启动时一次性导入旧的 `image_tasks.json` / `image_index.json` / `image_tags.json`；加密备份改为包含 `image-data.sqlite3` 一致性快照。
 + [新增] Studio 打开时会扫描浏览器本地对话历史中内嵌的图片并导入图片管理，后端按图片内容哈希跳过图库中已存在的图片。
++ [新增] 设置页支持将“图片自动清理周期”设为 0 以关闭自动清理，新安装默认不自动清理图片；已有配置保留原值，正数周期仍按小时自动清理。
++ [新增] 提示词源支持逐项单独同步，同步失败后可“只同步失败项”，并在操作抽屉中逐项展示成功或具体失败原因；同步摘要补充待同步计数。
 + [优化] 图像处理与加密备份全部改为纯 Go 实现（Lanczos3/Catmull-Rom 缩放、格式转换、缩略图、SVG 校验、OpenSSL 兼容 AES-256-CBC 加密），彻底移除 Python 代码/脚本、Node 运行时图片脚本、Docker 部署与在线更新功能。
 + [优化] 更新默认聊天模型目录为上游当前可用模型（GPT-5.6 Terra/Luna、GPT-5.6 mini 系列、GPT-6 系列、research、auto），移除已下架的旧模型。
 + [优化] 对话生图默认返回 base64 图片内容，同源图片下载补齐认证与目标路径请求头；生成的图片资产同时保存正常 URL、文件路径和 base64 内容，并按实际格式保存为 `.png` / `.jpg` 等对应文件。

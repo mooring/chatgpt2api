@@ -20,8 +20,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shirou/gopsutil/v4/disk"
+	"gorm.io/gorm"
 
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/media"
 	"chatgpt2api/internal/upstream/tlsclient"
 )
@@ -39,19 +41,20 @@ type GenBoxPushState struct {
 }
 
 type IndexEntry struct {
-	ID         string           `json:"id"`
-	Path       string           `json:"path"`
-	Filename   string           `json:"filename"`
-	SizeBytes  int64            `json:"size_bytes"`
-	CreatedAt  string           `json:"created_at"`
-	Date       string           `json:"date"`
-	MimeType   string           `json:"mime_type"`
-	Width      *int             `json:"width,omitempty"`
-	Height     *int             `json:"height,omitempty"`
-	Local      bool             `json:"local"`
-	WebDAV     bool             `json:"webdav"`
-	SHA256     string           `json:"sha256,omitempty"`
-	GenBoxPush *GenBoxPushState `json:"genbox_push,omitempty"`
+	ID          string           `json:"id"`
+	Path        string           `json:"path"`
+	Filename    string           `json:"filename"`
+	SizeBytes   int64            `json:"size_bytes"`
+	CreatedAt   string           `json:"created_at"`
+	Date        string           `json:"date"`
+	MimeType    string           `json:"mime_type"`
+	Width       *int             `json:"width,omitempty"`
+	Height      *int             `json:"height,omitempty"`
+	Local       bool             `json:"local"`
+	WebDAV      bool             `json:"webdav"`
+	SHA256      string           `json:"sha256,omitempty"`
+	GenBoxPush  *GenBoxPushState `json:"genbox_push,omitempty"`
+	NeverExpire bool             `json:"never_expire,omitempty"`
 }
 
 type GalleryItem struct {
@@ -67,6 +70,7 @@ type GalleryItem struct {
 	Expired          bool             `json:"expired"`
 	ExpiresAt        *string          `json:"expires_at"`
 	ExpiresInSeconds *int64           `json:"expires_in_seconds"`
+	NeverExpire      bool             `json:"never_expire"`
 	Tags             []string         `json:"tags"`
 	Storage          string           `json:"storage"` // local | webdav | both
 	Local            bool             `json:"local"`
@@ -97,8 +101,7 @@ type Service struct {
 	dataDir     string
 	imagesDir   string
 	thumbsDir   string
-	indexFile   string
-	tagsFile    string
+	db          *imagedb.Database
 	settingsSvc *settings.Service
 
 	mu         sync.RWMutex
@@ -108,7 +111,10 @@ type Service struct {
 	webdavDirs map[string]struct{}
 }
 
-func NewService(dataDir string, settingsSvc *settings.Service) (*Service, error) {
+func NewService(dataDir string, db *imagedb.Database, settingsSvc *settings.Service) (*Service, error) {
+	if db == nil {
+		return nil, errors.New("image database is required")
+	}
 	imgDir := filepath.Join(dataDir, "images")
 	thumbDir := filepath.Join(dataDir, "image_thumbnails")
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
@@ -121,54 +127,141 @@ func NewService(dataDir string, settingsSvc *settings.Service) (*Service, error)
 		dataDir:     dataDir,
 		imagesDir:   imgDir,
 		thumbsDir:   thumbDir,
-		indexFile:   filepath.Join(dataDir, "image_index.json"),
-		tagsFile:    filepath.Join(dataDir, "image_tags.json"),
+		db:          db,
 		settingsSvc: settingsSvc,
 		index:       make(map[string]IndexEntry),
 		tags:        make(map[string][]string),
 		webdavDirs:  make(map[string]struct{}),
 	}
-	s.loadFromDisk()
+	if err := s.loadFromDatabase(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
-func (s *Service) loadFromDisk() {
-	if raw, err := os.ReadFile(s.indexFile); err == nil {
-		var entries map[string]IndexEntry
-		if json.Unmarshal(raw, &entries) == nil && entries != nil {
-			s.index = entries
+func (s *Service) loadFromDatabase() error {
+	var assets []imagedb.ImageAsset
+	if err := s.db.GORM.Find(&assets).Error; err != nil {
+		return fmt.Errorf("load image assets: %w", err)
+	}
+	for _, row := range assets {
+		entry := IndexEntry{
+			ID:          row.ID,
+			Path:        row.Path,
+			Filename:    row.Filename,
+			SizeBytes:   row.SizeBytes,
+			CreatedAt:   row.CreatedAt,
+			Date:        row.Date,
+			MimeType:    row.MimeType,
+			Width:       row.Width,
+			Height:      row.Height,
+			Local:       row.Local,
+			WebDAV:      row.WebDAV,
+			SHA256:      row.SHA256,
+			NeverExpire: row.NeverExpire,
+		}
+		if row.GenBoxPushJSON != "" {
+			var push GenBoxPushState
+			if json.Unmarshal([]byte(row.GenBoxPushJSON), &push) == nil {
+				entry.GenBoxPush = &push
+			}
+		}
+		s.index[row.Path] = entry
+	}
+	var tagRows []imagedb.ImageTag
+	if err := s.db.GORM.Find(&tagRows).Error; err != nil {
+		return fmt.Errorf("load image tags: %w", err)
+	}
+	for _, row := range tagRows {
+		var list []string
+		if json.Unmarshal([]byte(row.TagsJSON), &list) == nil && list != nil {
+			s.tags[row.Path] = list
 		}
 	}
-	if raw, err := os.ReadFile(s.tagsFile); err == nil {
-		var t map[string][]string
-		if json.Unmarshal(raw, &t) == nil && t != nil {
-			s.tags = t
+	return nil
+}
+
+func assetRowFromEntry(entry IndexEntry) (imagedb.ImageAsset, error) {
+	pushJSON := ""
+	if entry.GenBoxPush != nil {
+		raw, err := json.Marshal(entry.GenBoxPush)
+		if err != nil {
+			return imagedb.ImageAsset{}, err
 		}
+		pushJSON = string(raw)
 	}
+	return imagedb.ImageAsset{
+		Path:           entry.Path,
+		ID:             entry.ID,
+		Filename:       entry.Filename,
+		SizeBytes:      entry.SizeBytes,
+		CreatedAt:      entry.CreatedAt,
+		Date:           entry.Date,
+		MimeType:       entry.MimeType,
+		Width:          entry.Width,
+		Height:         entry.Height,
+		Local:          entry.Local,
+		WebDAV:         entry.WebDAV,
+		SHA256:         entry.SHA256,
+		GenBoxPushJSON: pushJSON,
+		NeverExpire:    entry.NeverExpire,
+	}, nil
+}
+
+func (s *Service) saveEntryLocked(entry IndexEntry) error {
+	row, err := assetRowFromEntry(entry)
+	if err != nil {
+		return err
+	}
+	if err := s.db.GORM.Save(&row).Error; err != nil {
+		return fmt.Errorf("save image asset: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) saveIndexLocked() error {
-	raw, err := json.MarshalIndent(s.index, "", "  ")
-	if err != nil {
+	var existing []imagedb.ImageAsset
+	if err := s.db.GORM.Find(&existing).Error; err != nil {
 		return err
 	}
-	tmp := s.indexFile + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
+	for _, row := range existing {
+		if _, ok := s.index[row.Path]; !ok {
+			if err := s.db.GORM.Where("path = ?", row.Path).Delete(&imagedb.ImageAsset{}).Error; err != nil {
+				return err
+			}
+		}
 	}
-	return os.Rename(tmp, s.indexFile)
+	for _, entry := range s.index {
+		if err := s.saveEntryLocked(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) saveTagsLocked() error {
-	raw, err := json.MarshalIndent(s.tags, "", "  ")
-	if err != nil {
+	var existing []imagedb.ImageTag
+	if err := s.db.GORM.Find(&existing).Error; err != nil {
 		return err
 	}
-	tmp := s.tagsFile + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return err
+	for _, row := range existing {
+		if _, ok := s.tags[row.Path]; !ok {
+			if err := s.db.GORM.Where("path = ?", row.Path).Delete(&imagedb.ImageTag{}).Error; err != nil {
+				return err
+			}
+		}
 	}
-	return os.Rename(tmp, s.tagsFile)
+	for rel, list := range s.tags {
+		raw, err := json.Marshal(list)
+		if err != nil {
+			return err
+		}
+		row := imagedb.ImageTag{Path: rel, TagsJSON: string(raw)}
+		if err := s.db.GORM.Save(&row).Error; err != nil {
+			return fmt.Errorf("save image tags: %w", err)
+		}
+	}
+	return nil
 }
 
 func cleanRelPath(raw string) (string, error) {
@@ -260,8 +353,11 @@ func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (Ind
 	}
 
 	s.mu.Lock()
+	if err := s.saveEntryLocked(entry); err != nil {
+		s.mu.Unlock()
+		return IndexEntry{}, "", err
+	}
 	s.index[relPath] = entry
-	_ = s.saveIndexLocked()
 	s.mu.Unlock()
 
 	return entry, s.PublicURL(relPath), nil
@@ -327,8 +423,8 @@ func (s *Service) QueryGallery(startDate, endDate, tag, search string, page, pag
 	}
 	cfg := s.settingsSvc.Get()
 	retHours := cfg.ImageRetentionHours
-	if retHours < 1 {
-		retHours = 24
+	if retHours < 0 {
+		retHours = 0
 	}
 	now := time.Now().UTC()
 
@@ -399,16 +495,18 @@ func (s *Service) QueryGallery(startDate, endDate, tag, search string, page, pag
 		var expiresAt *string
 		var expiresIn *int64
 		expired := false
-		if ct, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
-			exp := ct.Add(time.Duration(retHours) * time.Hour)
-			expStr := exp.Format(time.RFC3339)
-			expiresAt = &expStr
-			rem := int64(exp.Sub(now).Seconds())
-			if rem < 0 {
-				rem = 0
-				expired = true
+		if retHours > 0 && !e.NeverExpire {
+			if ct, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
+				exp := ct.Add(time.Duration(retHours) * time.Hour)
+				expStr := exp.Format(time.RFC3339)
+				expiresAt = &expStr
+				rem := int64(exp.Sub(now).Seconds())
+				if rem < 0 {
+					rem = 0
+					expired = true
+				}
+				expiresIn = &rem
 			}
-			expiresIn = &rem
 		}
 		totalBytes += e.SizeBytes
 		filtered = append(filtered, GalleryItem{
@@ -424,6 +522,7 @@ func (s *Service) QueryGallery(startDate, endDate, tag, search string, page, pag
 			Expired:          expired,
 			ExpiresAt:        expiresAt,
 			ExpiresInSeconds: expiresIn,
+			NeverExpire:      e.NeverExpire,
 			Tags:             itemTags,
 			Storage:          storageKind,
 			Local:            e.Local,
@@ -501,6 +600,7 @@ func (s *Service) Delete(ctx context.Context, paths []string, startDate, endDate
 
 	cfg := s.settingsSvc.Get()
 	removed := 0
+	removedPaths := make([]string, 0, len(targets))
 	for rel, e := range targets {
 		_ = os.Remove(filepath.Join(s.imagesDir, filepath.FromSlash(rel)))
 		_ = os.Remove(filepath.Join(s.thumbsDir, filepath.FromSlash(rel)+".thumb"))
@@ -509,11 +609,12 @@ func (s *Service) Delete(ctx context.Context, paths []string, startDate, endDate
 		}
 		delete(s.index, rel)
 		delete(s.tags, rel)
+		removedPaths = append(removedPaths, rel)
 		removed++
 	}
 	if removed > 0 {
-		_ = s.saveIndexLocked()
-		_ = s.saveTagsLocked()
+		_ = s.db.GORM.Where("path IN ?", removedPaths).Delete(&imagedb.ImageAsset{}).Error
+		_ = s.db.GORM.Where("path IN ?", removedPaths).Delete(&imagedb.ImageTag{}).Error
 	}
 	return removed
 }
@@ -535,14 +636,85 @@ func (s *Service) SetTags(rawPath string, newTags []string) ([]string, error) {
 		}
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(clean) == 0 {
+		if err := s.db.GORM.Where("path = ?", rel).Delete(&imagedb.ImageTag{}).Error; err != nil {
+			return nil, err
+		}
 		delete(s.tags, rel)
 	} else {
+		raw, err := json.Marshal(clean)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.db.GORM.Save(&imagedb.ImageTag{Path: rel, TagsJSON: string(raw)}).Error; err != nil {
+			return nil, fmt.Errorf("save image tags: %w", err)
+		}
 		s.tags[rel] = clean
 	}
-	_ = s.saveTagsLocked()
-	s.mu.Unlock()
 	return clean, nil
+}
+
+func (s *Service) SetNeverExpire(paths []string, neverExpire bool) map[string]any {
+	updated := 0
+	s.mu.Lock()
+	updates := make([]IndexEntry, 0, len(paths))
+	seen := map[string]struct{}{}
+	for _, rawPath := range paths {
+		rel, err := cleanRelPath(rawPath)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		entry, ok := s.index[rel]
+		if !ok || entry.NeverExpire == neverExpire {
+			continue
+		}
+		seen[rel] = struct{}{}
+		entry.NeverExpire = neverExpire
+		updates = append(updates, entry)
+	}
+	if len(updates) > 0 {
+		err := s.db.GORM.Transaction(func(tx *gorm.DB) error {
+			for _, entry := range updates {
+				row, err := assetRowFromEntry(entry)
+				if err != nil {
+					return err
+				}
+				if err := tx.Save(&row).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			s.mu.Unlock()
+			return map[string]any{
+				"updated":      0,
+				"never_expire": neverExpire,
+				"message":      "保存永不过期状态失败",
+			}
+		}
+		for _, entry := range updates {
+			s.index[entry.Path] = entry
+			updated++
+		}
+	}
+	s.mu.Unlock()
+
+	message := "没有需要更新的图片"
+	if updated > 0 && neverExpire {
+		message = fmt.Sprintf("已设置 %d 张图片为永不过期", updated)
+	} else if updated > 0 {
+		message = fmt.Sprintf("已取消 %d 张图片的永不过期", updated)
+	}
+	return map[string]any{
+		"updated":      updated,
+		"never_expire": neverExpire,
+		"message":      message,
+	}
 }
 
 func (s *Service) BuildZip(ctx context.Context, paths []string) ([]byte, error) {
@@ -616,12 +788,11 @@ func (s *Service) CompressLocal() map[string]any {
 		if err := os.WriteFile(full, smaller, 0o644); err == nil {
 			saved += int64(len(data) - len(smaller))
 			e.SizeBytes = int64(len(smaller))
-			s.index[rel] = e
-			compressed++
+			if err := s.saveEntryLocked(e); err == nil {
+				s.index[rel] = e
+				compressed++
+			}
 		}
-	}
-	if compressed > 0 {
-		_ = s.saveIndexLocked()
 	}
 	return map[string]any{
 		"compressed":  compressed,
@@ -633,11 +804,18 @@ func (s *Service) CompressLocal() map[string]any {
 
 func (s *Service) RetentionCleanup(ctx context.Context, overrideHours *int, dryRun bool) map[string]any {
 	hours := s.settingsSvc.Get().ImageRetentionHours
-	if overrideHours != nil && *overrideHours > 0 {
+	if overrideHours != nil {
 		hours = *overrideHours
 	}
-	if hours < 1 {
-		hours = 24
+	if hours <= 0 {
+		return map[string]any{
+			"enabled":            false,
+			"removed":            0,
+			"removed_size_bytes": int64(0),
+			"retention_hours":    0,
+			"dry_run":            dryRun,
+			"message":            "未启用图片自动清理",
+		}
 	}
 	cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
 
@@ -645,6 +823,9 @@ func (s *Service) RetentionCleanup(ctx context.Context, overrideHours *int, dryR
 	var expiredPaths []string
 	var removedBytes int64
 	for rel, e := range s.index {
+		if e.NeverExpire {
+			continue
+		}
 		if ct, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil && ct.Before(cutoff) {
 			expiredPaths = append(expiredPaths, rel)
 			removedBytes += e.SizeBytes
@@ -657,6 +838,7 @@ func (s *Service) RetentionCleanup(ctx context.Context, overrideHours *int, dryR
 		removed = s.Delete(ctx, expiredPaths, "", "", false)
 	}
 	return map[string]any{
+		"enabled":            true,
 		"removed":            removed,
 		"removed_size_bytes": removedBytes,
 		"retention_hours":    hours,
@@ -688,7 +870,7 @@ func (s *Service) CleanupToTargetFreeMB(ctx context.Context, targetFreeMB int, d
 	s.mu.RLock()
 	entries := make([]IndexEntry, 0, len(s.index))
 	for _, e := range s.index {
-		if e.Local {
+		if e.Local && !e.NeverExpire {
 			entries = append(entries, e)
 		}
 	}
@@ -765,8 +947,11 @@ func (s *Service) PushToGenBox(ctx context.Context, rawPath string) (map[string]
 	s.mu.Lock()
 	if e, ok := s.index[rel]; ok {
 		e.GenBoxPush = state
+		if err := s.saveEntryLocked(e); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 		s.index[rel] = e
-		_ = s.saveIndexLocked()
 	}
 	s.mu.Unlock()
 
@@ -847,15 +1032,11 @@ func (s *Service) SyncLocalToWebDAV(ctx context.Context) (map[string]any, error)
 		s.mu.Lock()
 		if cur, ok := s.index[e.Path]; ok {
 			cur.WebDAV = true
+			_ = s.saveEntryLocked(cur)
 			s.index[e.Path] = cur
 		}
 		s.mu.Unlock()
 		uploaded++
-	}
-	if uploaded > 0 {
-		s.mu.Lock()
-		_ = s.saveIndexLocked()
-		s.mu.Unlock()
 	}
 	return map[string]any{
 		"uploaded": uploaded,

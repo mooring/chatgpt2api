@@ -614,6 +614,7 @@ func (s *Service) RetentionCleanup(overrideHours *int, dryRun bool) map[string]a
 		kept = 0
 	}
 	return map[string]any{
+		"enabled":            true,
 		"removed":            expiredCount,
 		"kept":               kept,
 		"removed_size_bytes": expiredCount * 512,

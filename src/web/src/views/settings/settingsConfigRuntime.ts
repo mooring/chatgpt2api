@@ -62,10 +62,13 @@ function hasAccountCleanupTargets(result: AccountCleanupResult): boolean {
 }
 
 function retentionCleanupMessage(result: RetentionCleanupResult): string {
+  const imageSummary = result.images.enabled
+    ? `图片：${result.images.removed || 0} 个，保留 ${result.images.retention_hours} 小时。`
+    : '图片：已关闭自动清理。'
   return [
     `按当前保留策略检测到 ${result.total_removed} 项可清理数据，预计释放 ${formatBytes(result.total_size_bytes)}。`,
     `日志：${result.logs.removed || 0} 条，保留 ${result.logs.retention_hours} 小时。`,
-    `图片：${result.images.removed || 0} 个，保留 ${result.images.retention_hours} 小时。`,
+    imageSummary,
     '是否立即删除这些过期数据？',
   ].join('\n')
 }

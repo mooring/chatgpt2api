@@ -3,20 +3,20 @@ package imagestorage
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"chatgpt2api/internal/database"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 )
 
 func TestImageStorageLifecycle(t *testing.T) {
@@ -29,7 +29,12 @@ func TestImageStorageLifecycle(t *testing.T) {
 	defer db.Close()
 	settingsSvc, _ := settings.NewService(db.GORM)
 
-	svc, err := NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +75,80 @@ func TestImageStorageLifecycle(t *testing.T) {
 	}
 }
 
+func TestImageRetentionDisabledByDefault(t *testing.T) {
+	dir := t.TempDir()
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "retention.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, err := settings.NewService(db.GORM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settingsSvc.Get().ImageRetentionHours != 0 {
+		t.Fatalf("expected image retention disabled by default")
+	}
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	entry, _, err := svc.Save(context.Background(), buf.Bytes(), "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	old := time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339)
+	svc.mu.Lock()
+	e := svc.index[entry.Path]
+	e.CreatedAt = old
+	svc.index[entry.Path] = e
+	if err := svc.saveIndexLocked(); err != nil {
+		svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	svc.mu.Unlock()
+
+	page := svc.QueryGallery("", "", "", "", 1, 24)
+	if page.RetentionHours != 0 || len(page.Items) != 1 {
+		t.Fatalf("unexpected gallery page when cleanup disabled: %+v", page)
+	}
+	item := page.Items[0]
+	if item.Expired || item.ExpiresAt != nil || item.ExpiresInSeconds != nil {
+		t.Fatalf("expected no expiry projection when cleanup disabled, got %+v", item)
+	}
+
+	for _, override := range []*int{nil, new(int)} {
+		res := svc.RetentionCleanup(context.Background(), override, false)
+		if res["enabled"] != false || res["removed"] != 0 || res["retention_hours"] != 0 {
+			t.Fatalf("expected disabled cleanup no-op, got %+v", res)
+		}
+		if svc.QueryGallery("", "", "", "", 1, 24).Total != 1 {
+			t.Fatalf("expected image to remain when cleanup disabled")
+		}
+	}
+
+	hours := 24
+	res := svc.RetentionCleanup(context.Background(), &hours, false)
+	if res["enabled"] != true || res["removed"] != 1 || res["retention_hours"] != 24 {
+		t.Fatalf("expected explicit override cleanup, got %+v", res)
+	}
+	if svc.QueryGallery("", "", "", "", 1, 24).Total != 0 {
+		t.Fatalf("expected old image to be removed with explicit override")
+	}
+}
+
 func TestImportImagesDeduplicatesExistingGallery(t *testing.T) {
 	dir := t.TempDir()
 	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "import.db"))
@@ -82,7 +161,12 @@ func TestImportImagesDeduplicatesExistingGallery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,24 +199,10 @@ func TestImportImagesDeduplicatesExistingGallery(t *testing.T) {
 	}
 
 	// Legacy index entries without sha256 must still deduplicate by file content.
-	indexFile := filepath.Join(dir, "image_index.json")
-	rawIndex, err := os.ReadFile(indexFile)
-	if err != nil {
+	if err := imageDB.GORM.Model(&imagedb.ImageAsset{}).Where("1 = 1").UpdateColumn("sha256", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	var entries map[string]IndexEntry
-	if err := json.Unmarshal(rawIndex, &entries); err != nil {
-		t.Fatal(err)
-	}
-	for k, entry := range entries {
-		entry.SHA256 = ""
-		entries[k] = entry
-	}
-	rawIndex, _ = json.Marshal(entries)
-	if err := os.WriteFile(indexFile, rawIndex, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	reloaded, err := NewService(dir, settingsSvc)
+	reloaded, err := NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +240,12 @@ func TestSyncLocalToWebDAVReturnsFileErrors(t *testing.T) {
 	if _, err := settingsSvc.Patch([]byte(`{"revision":"` + view.Revision + `","image_storage":{"enabled":true,"mode":"local","webdav_url":"` + srv.URL + `","webdav_root_path":"chatgpt2api/images"}}`)); err != nil {
 		t.Fatalf("enable webdav settings failed: %v", err)
 	}
-	svc, err := NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +299,12 @@ func TestWebDAVMKCOLBeforePut(t *testing.T) {
 	}
 	defer db.Close()
 	settingsSvc, _ := settings.NewService(db.GORM)
-	svc, err := NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}

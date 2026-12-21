@@ -25,6 +25,7 @@ import (
 	"chatgpt2api/internal/domain/imagestorage"
 	"chatgpt2api/internal/domain/proxy"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/protocol/filter"
 	"chatgpt2api/internal/upstream/chatgpt"
 )
@@ -41,7 +42,12 @@ func TestProcessAndSaveImageStoresBase64WithMatchingExtension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storageSvc, err := imagestorage.NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	storageSvc, err := imagestorage.NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +123,12 @@ func TestSaveConversationImagesDownloadsAndStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storageSvc, err := imagestorage.NewService(dir, settingsSvc)
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	storageSvc, err := imagestorage.NewService(dir, imageDB, settingsSvc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,34 +151,51 @@ func TestSaveConversationImagesDownloadsAndStores(t *testing.T) {
 	if data, err := os.ReadFile(savedPath); err != nil || !bytes.Equal(data, pngBuf.Bytes()) {
 		t.Fatalf("expected saved conversation image on disk, err=%v", err)
 	}
-	indexRaw, err := os.ReadFile(filepath.Join(dir, "image_index.json"))
-	if err != nil || !strings.Contains(string(indexRaw), asset.Path) {
-		t.Fatalf("expected image index to include conversation image, err=%v raw=%s", err, string(indexRaw))
+	var stored imagedb.ImageAsset
+	if err := imageDB.GORM.Where("path = ?", asset.Path).First(&stored).Error; err != nil {
+		t.Fatalf("expected image catalog row for conversation image: %v", err)
 	}
 }
 
-func TestLoadFromDiskNormalizesInterruptedTaskContract(t *testing.T) {
+func TestLoadFromDatabaseNormalizesInterruptedTaskContract(t *testing.T) {
 	dir := t.TempDir()
-	tasksFile := filepath.Join(dir, "image_tasks.json")
-	raw, err := json.Marshal([]ImageTaskRow{{
-		ID:             "task-interrupted",
-		Status:         "running",
-		Terminal:       false,
-		RequestedCount: 1,
-		PendingCount:   1,
-		Results:        []ImageTaskAsset{},
-	}})
+	imageDB, err := imagedb.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(tasksFile, raw, 0o644); err != nil {
+	defer imageDB.Close()
+	row := imagedb.ImageTask{
+		ID:             "task-interrupted",
+		Status:         "running",
+		Terminal:       false,
+		Mode:           "generate",
+		Model:          "codex-gpt-image-2",
+		Size:           "auto",
+		Quality:        "auto",
+		StageCode:      "generating",
+		StageLabel:     "正在生成图像",
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		RequestedCount: 1,
+		PendingCount:   1,
+		ResultsJSON:    "[]",
+		ActionsJSON:    "{}",
+	}
+	if err := imageDB.GORM.Save(&row).Error; err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{tasksFile: tasksFile, tasks: map[string]*ImageTaskRow{}}
-	svc.loadFromDisk()
+	svc := &Service{imageDB: imageDB, tasks: map[string]*ImageTaskRow{}}
+	svc.loadFromDatabase()
 	task := svc.tasks["task-interrupted"]
 	if task == nil || !task.Terminal || task.Status != "failed" || task.PendingCount != 0 || task.FailedCount != 1 {
 		t.Fatalf("unexpected interrupted task projection: %+v", task)
+	}
+	var persisted imagedb.ImageTask
+	if err := imageDB.GORM.Where("id = ?", "task-interrupted").First(&persisted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !persisted.Terminal || persisted.Status != "failed" || persisted.PendingCount != 0 {
+		t.Fatalf("interrupted task was not persisted as failed terminal: %+v", persisted)
 	}
 }
 
@@ -225,7 +253,9 @@ func TestMultiImageGenerationAndAutoPushGenBox(t *testing.T) {
 	proxySvc := proxy.NewService(db.GORM, settingsSvc)
 	accSvc := account.NewService(db.GORM, settingsSvc, proxySvc)
 	catSvc := catalog.NewService(settingsSvc)
-	imgStoreSvc, _ := imagestorage.NewService(dir, settingsSvc)
+	imageDB, _ := imagedb.Open(dir)
+	defer imageDB.Close()
+	imgStoreSvc, _ := imagestorage.NewService(dir, imageDB, settingsSvc)
 	filterSvc := filter.NewService(settingsSvc)
 	upClient := chatgpt.NewClient(settingsSvc)
 	upClient.SetBaseURL(mockUp.URL)
@@ -239,7 +269,7 @@ func TestMultiImageGenerationAndAutoPushGenBox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svc := NewService(dir, settingsSvc, accSvc, catSvc, imgStoreSvc, filterSvc, upClient)
+	svc := NewService(imageDB, settingsSvc, accSvc, catSvc, imgStoreSvc, filterSvc, upClient)
 	svc.Start()
 	defer svc.Stop()
 

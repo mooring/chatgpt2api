@@ -16,7 +16,7 @@ flowchart LR
     ControlAPI --> Domain
     Domain --> Upstream["ChatGPT Web & OAuth upstream<br/>src/backend/internal/upstream"]
     Domain --> AppDB["Application Database (GORM)<br/>SQLite3 / PostgreSQL / MySQL"]
-    Domain --> TaskFiles["Image Task JSON<br/>data/image_tasks.json"]
+    Domain --> TaskFiles["Image Database<br/>data/image_data.db"]
     Domain --> Assets["Image & editable-file assets<br/>local filesystem and optional WebDAV"]
     Domain --> Live["Process memory<br/>Active Requests & host metrics"]
     Nanocat["nanocat-ui package"] --> Browser
@@ -52,4 +52,6 @@ Vue SPA.
 | Studio conversation presentation state | Browser-local storage | Studio conversation runtimes |
 
 See [`../adr/0005-go-backend-binary-deployment-and-tri-database.md`](../adr/0005-go-backend-binary-deployment-and-tri-database.md)
+for the Go rewrite, binary deployment, and tri-database decisions.
+)
 for the Go rewrite, binary deployment, and tri-database decisions.

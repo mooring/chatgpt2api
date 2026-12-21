@@ -35,6 +35,7 @@ export interface RetentionCleanupRequest {
 }
 
 export interface RetentionCleanupSection {
+  enabled: boolean
   removed: number
   kept?: number
   removed_size_bytes: number

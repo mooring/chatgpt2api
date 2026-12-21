@@ -58,6 +58,7 @@ export interface PromptSourceSyncSummary {
   tone: PromptSourceSyncSummaryTone
   total: number
   succeeded: number
+  pending: number
   failed: number
   message: string
 }
@@ -146,10 +147,11 @@ function validatePromptLibraryView(value: unknown): PromptLibraryView {
     || !PROMPT_SOURCE_SYNC_SUMMARY_TONES.has(value.sync_summary.tone as PromptSourceSyncSummaryTone)
     || !isNonNegativeInteger(value.sync_summary.total)
     || !isNonNegativeInteger(value.sync_summary.succeeded)
+    || !isNonNegativeInteger(value.sync_summary.pending)
     || !isNonNegativeInteger(value.sync_summary.failed)
     || value.sync_summary.total !== value.enabled_source_count
     || value.sync_summary.failed !== value.source_error_count
-    || value.sync_summary.succeeded + value.sync_summary.failed !== value.sync_summary.total
+    || value.sync_summary.succeeded + value.sync_summary.pending + value.sync_summary.failed !== value.sync_summary.total
     || typeof value.sync_summary.message !== 'string'
     || !value.sync_summary.message.trim()
   ) {
@@ -186,5 +188,8 @@ export const promptsApi = {
   ),
   refreshSources: () => promptViewRequest(
     apiClient.post<never, unknown>('/api/admin/prompt-sources/refresh'),
+  ),
+  refreshFailedSources: () => promptViewRequest(
+    apiClient.post<never, unknown>('/api/admin/prompt-sources/refresh-failed'),
   ),
 }

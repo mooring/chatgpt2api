@@ -378,6 +378,21 @@ func mountSystemRoutes(r chi.Router, d Dependencies) {
 			}
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": tags})
 		})
+		r.Post("/api/images/never-expire", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Paths       []string `json:"paths"`
+				NeverExpire bool     `json:"never_expire"`
+			}
+			if err := httpx.DecodeJSON(r, &body, 4<<20); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "无效请求")
+				return
+			}
+			if len(body.Paths) == 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "请选择要更新的图片")
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, d.ImageStorage.SetNeverExpire(body.Paths, body.NeverExpire))
+		})
 		r.Get("/api/images/storage", func(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSON(w, http.StatusOK, d.ImageStorage.StorageStats())
 		})

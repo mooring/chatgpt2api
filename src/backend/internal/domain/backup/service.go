@@ -30,10 +30,12 @@ import (
 
 	"chatgpt2api/internal/database"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 )
 
 type Service struct {
 	db          *database.Database
+	imageDB     *imagedb.Database
 	dataDir     string
 	settingsSvc *settings.Service
 
@@ -41,9 +43,10 @@ type Service struct {
 	running bool
 }
 
-func NewService(db *database.Database, dataDir string, settingsSvc *settings.Service) *Service {
+func NewService(db *database.Database, imageDB *imagedb.Database, dataDir string, settingsSvc *settings.Service) *Service {
 	return &Service{
 		db:          db,
+		imageDB:     imageDB,
 		dataDir:     dataDir,
 		settingsSvc: settingsSvc,
 	}
@@ -427,8 +430,14 @@ func (s *Service) buildArchive(ctx context.Context, cfg settings.Backup) ([]byte
 		})
 	}
 
-	if cfg.Include.ImageTasks {
-		_ = addFile("data/image_tasks.json", filepath.Join(s.dataDir, "image_tasks.json"))
+	if s.imageDB != nil {
+		snapPath := filepath.Join(tmpDir, "image-data.sqlite3")
+		if err := s.imageDB.Snapshot(ctx, snapPath, cfg.Include.ImageTasks); err != nil {
+			return nil, fmt.Errorf("image database snapshot failed: %w", err)
+		}
+		if err := addFile("data/image-data.sqlite3", snapPath); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Include.EditableFiles {
 		_ = addDir("data/files", filepath.Join(s.dataDir, "files"))
@@ -436,8 +445,6 @@ func (s *Service) buildArchive(ctx context.Context, cfg settings.Backup) ([]byte
 	if cfg.Include.Images {
 		_ = addDir("data/images", filepath.Join(s.dataDir, "images"))
 	}
-	_ = addFile("data/image_index.json", filepath.Join(s.dataDir, "image_index.json"))
-	_ = addFile("data/image_tags.json", filepath.Join(s.dataDir, "image_tags.json"))
 
 	if err := tw.Close(); err != nil {
 		return nil, err

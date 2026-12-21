@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +16,7 @@ import (
 	"chatgpt2api/internal/domain/catalog"
 	"chatgpt2api/internal/domain/imagestorage"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/media"
 	"chatgpt2api/internal/protocol/filter"
 	"chatgpt2api/internal/upstream/chatgpt"
@@ -124,7 +123,7 @@ type SyncGenerateResult struct {
 }
 
 type Service struct {
-	tasksFile        string
+	imageDB          *imagedb.Database
 	settingsSvc      *settings.Service
 	accountSvc       *account.Service
 	catalogSvc       *catalog.Service
@@ -140,7 +139,7 @@ type Service struct {
 }
 
 func NewService(
-	dataDir string,
+	imageDB *imagedb.Database,
 	settingsSvc *settings.Service,
 	accountSvc *account.Service,
 	catalogSvc *catalog.Service,
@@ -149,7 +148,7 @@ func NewService(
 	upstream *chatgpt.Client,
 ) *Service {
 	s := &Service{
-		tasksFile:   filepath.Join(dataDir, "image_tasks.json"),
+		imageDB:     imageDB,
 		settingsSvc: settingsSvc,
 		accountSvc:  accountSvc,
 		catalogSvc:  catalogSvc,
@@ -160,7 +159,7 @@ func NewService(
 		queue:       make(chan string, 128),
 		stop:        make(chan struct{}),
 	}
-	s.loadFromDisk()
+	s.loadFromDatabase()
 	return s
 }
 
@@ -190,55 +189,170 @@ func (s *Service) Stop() {
 	close(s.stop)
 }
 
-func (s *Service) loadFromDisk() {
-	raw, err := os.ReadFile(s.tasksFile)
-	if err != nil {
+func (s *Service) loadFromDatabase() {
+	if s.imageDB == nil {
 		return
 	}
-	var list []*ImageTaskRow
-	if json.Unmarshal(raw, &list) == nil {
-		now := time.Now().UTC().Format(time.RFC3339)
-		changed := false
-		for _, t := range list {
-			if !t.Terminal {
-				t.Status = "failed"
-				t.Terminal = true
-				t.StageCode = "interrupted"
-				t.StageLabel = "任务中断"
-				t.ErrorCode = "interrupted_by_restart"
-				t.PublicError = "服务重启导致任务中断"
-				t.PendingCount = 0
-				t.FailedCount = t.RequestedCount - t.SucceededCount
-				if t.FailedCount < 0 {
-					t.FailedCount = 0
-				}
-				t.UpdatedAt = now
-				changed = true
-			} else if t.PendingCount != 0 {
-				t.PendingCount = 0
-				changed = true
+	var rows []imagedb.ImageTask
+	if err := s.imageDB.GORM.Order("created_at DESC").Find(&rows).Error; err != nil {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, row := range rows {
+		t := taskRowFromRow(row)
+		if !t.Terminal {
+			t.Status = "failed"
+			t.Terminal = true
+			t.StageCode = "interrupted"
+			t.StageLabel = "任务中断"
+			t.ErrorCode = "interrupted_by_restart"
+			t.PublicError = "服务重启导致任务中断"
+			t.PendingCount = 0
+			t.FailedCount = t.RequestedCount - t.SucceededCount
+			if t.FailedCount < 0 {
+				t.FailedCount = 0
 			}
-			s.tasks[t.ID] = t
+			t.UpdatedAt = now
+			s.saveRowLocked(t)
+		} else if t.PendingCount != 0 {
+			t.PendingCount = 0
+			s.saveRowLocked(t)
 		}
-		if changed {
-			s.saveLocked()
-		}
+		s.tasks[t.ID] = t
 	}
 }
 
-func (s *Service) saveLocked() {
-	list := make([]*ImageTaskRow, 0, len(s.tasks))
-	for _, t := range s.tasks {
-		list = append(list, t)
+// taskRowFromRow rebuilds the in-memory projection from a persisted row.
+func taskRowFromRow(row imagedb.ImageTask) *ImageTaskRow {
+	t := &ImageTaskRow{
+		ID:              row.ID,
+		Status:          row.Status,
+		Terminal:        row.Terminal,
+		Mode:            row.Mode,
+		Model:           row.Model,
+		Size:            row.Size,
+		Quality:         row.Quality,
+		StageCode:       row.StageCode,
+		StageLabel:      row.StageLabel,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
+		RequestedCount:  row.RequestedCount,
+		SucceededCount:  row.SucceededCount,
+		FailedCount:     row.FailedCount,
+		PendingCount:    row.PendingCount,
+		DurationMs:      row.DurationMs,
+		ElapsedMs:       row.ElapsedMs,
+		ErrorCode:       row.ErrorCode,
+		PublicError:     row.PublicError,
+		Results:         []ImageTaskAsset{},
+		Actions:         ImageTaskActions{},
+		OwnerID:         row.OwnerID,
+		Prompt:          row.Prompt,
+		OutputFormat:    row.OutputFormat,
+		FrameCount:      row.FrameCount,
+		FrameDurationMs: row.FrameDurationMs,
+		AccountID:       row.AccountID,
+		ConversationID:  row.ConversationID,
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt > list[j].CreatedAt })
-	if len(list) > 500 {
-		list = list[:500]
+	if row.ResultsJSON != "" && row.ResultsJSON != "[]" && row.ResultsJSON != "null" {
+		_ = json.Unmarshal([]byte(row.ResultsJSON), &t.Results)
 	}
-	raw, _ := json.MarshalIndent(list, "", "  ")
-	tmp := s.tasksFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
-		_ = os.Rename(tmp, s.tasksFile)
+	if row.ActionsJSON != "" && row.ActionsJSON != "{}" && row.ActionsJSON != "null" {
+		_ = json.Unmarshal([]byte(row.ActionsJSON), &t.Actions)
+	}
+	if row.ReferenceImgsJSON != "" {
+		var list []string
+		if json.Unmarshal([]byte(row.ReferenceImgsJSON), &list) == nil {
+			for _, item := range list {
+				if raw, err := base64.StdEncoding.DecodeString(item); err == nil {
+					t.ReferenceImgs = append(t.ReferenceImgs, raw)
+				}
+			}
+		}
+	}
+	if t.Results == nil {
+		t.Results = []ImageTaskAsset{}
+	}
+	return t
+}
+
+// taskRowToRow maps the in-memory projection onto its persisted row shape.
+func taskRowToRow(t *ImageTaskRow) imagedb.ImageTask {
+	resultsJSON := "[]"
+	if raw, err := json.Marshal(t.Results); err == nil {
+		resultsJSON = string(raw)
+	}
+	actionsJSON := "{}"
+	if raw, err := json.Marshal(t.Actions); err == nil {
+		actionsJSON = string(raw)
+	}
+	refJSON := "[]"
+	if len(t.ReferenceImgs) > 0 {
+		list := make([]string, 0, len(t.ReferenceImgs))
+		for _, ref := range t.ReferenceImgs {
+			list = append(list, base64.StdEncoding.EncodeToString(ref))
+		}
+		if raw, err := json.Marshal(list); err == nil {
+			refJSON = string(raw)
+		}
+	}
+	return imagedb.ImageTask{
+		ID:                t.ID,
+		Status:            t.Status,
+		Terminal:          t.Terminal,
+		Mode:              t.Mode,
+		Model:             t.Model,
+		Size:              t.Size,
+		Quality:           t.Quality,
+		StageCode:         t.StageCode,
+		StageLabel:        t.StageLabel,
+		CreatedAt:         t.CreatedAt,
+		UpdatedAt:         t.UpdatedAt,
+		RequestedCount:    t.RequestedCount,
+		SucceededCount:    t.SucceededCount,
+		FailedCount:       t.FailedCount,
+		PendingCount:      t.PendingCount,
+		DurationMs:        t.DurationMs,
+		ElapsedMs:         t.ElapsedMs,
+		ErrorCode:         t.ErrorCode,
+		PublicError:       t.PublicError,
+		ResultsJSON:       resultsJSON,
+		ActionsJSON:       actionsJSON,
+		OwnerID:           t.OwnerID,
+		Prompt:            t.Prompt,
+		OutputFormat:      t.OutputFormat,
+		FrameCount:        t.FrameCount,
+		FrameDurationMs:   t.FrameDurationMs,
+		AccountID:         t.AccountID,
+		ConversationID:    t.ConversationID,
+		ReferenceImgsJSON: refJSON,
+	}
+}
+
+// saveRowLocked upserts one task row and prunes persisted history to the 500
+// most recent tasks. Callers must hold s.mu.
+func (s *Service) saveRowLocked(t *ImageTaskRow) {
+	if s.imageDB == nil {
+		return
+	}
+	row := taskRowToRow(t)
+	if err := s.imageDB.GORM.Save(&row).Error; err != nil {
+		return
+	}
+	var all []imagedb.ImageTask
+	if err := s.imageDB.GORM.Order("created_at DESC").Limit(501).Find(&all).Error; err != nil {
+		return
+	}
+	if len(all) <= 500 {
+		return
+	}
+	staleIDs := make([]string, 0, len(all)-500)
+	for _, stale := range all[500:] {
+		staleIDs = append(staleIDs, stale.ID)
+	}
+	_ = s.imageDB.GORM.Where("id IN ?", staleIDs).Delete(&imagedb.ImageTask{}).Error
+	for _, id := range staleIDs {
+		delete(s.tasks, id)
 	}
 }
 
@@ -299,7 +413,7 @@ func (s *Service) Submit(req GenerateRequest) (ImageTaskRow, error) {
 	select {
 	case s.queue <- row.ID:
 		s.tasks[row.ID] = row
-		s.saveLocked()
+		s.saveRowLocked(row)
 		cp := *row
 		s.mu.Unlock()
 		return cp, nil
@@ -385,7 +499,7 @@ func (s *Service) ResumePoll(ownerID, taskID string, extraTimeoutSecs float64) (
 	outFmt := t.OutputFormat
 	prompt := t.Prompt
 	cp := *t
-	s.saveLocked()
+	s.saveRowLocked(t)
 	s.mu.Unlock()
 
 	go func() {
@@ -475,7 +589,7 @@ func (s *Service) finishResumePoll(taskID string, assets []ImageTaskAsset, textR
 		}
 		t.Actions.ResumePoll = t.ConversationID != ""
 	}
-	s.saveLocked()
+	s.saveRowLocked(t)
 }
 
 func (s *Service) worker() {
@@ -515,7 +629,7 @@ func (s *Service) runTask(id string) {
 		ReferenceImgs:   t.ReferenceImgs,
 		ResponseFormat:  "url",
 	}
-	s.saveLocked()
+	s.saveRowLocked(t)
 	s.mu.Unlock()
 
 	res, err := s.GenerateSync(context.Background(), req)
@@ -577,7 +691,7 @@ func (s *Service) runTask(id string) {
 			s.maybeAutoPushGenBox(res.Assets)
 		}
 	}
-	s.saveLocked()
+	s.saveRowLocked(t)
 }
 
 func (s *Service) maybeAutoPushGenBox(assets []ImageTaskAsset) {

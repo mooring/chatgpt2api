@@ -29,6 +29,7 @@ import (
 	"chatgpt2api/internal/domain/remoteimport"
 	"chatgpt2api/internal/domain/retention"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/protocol/chat"
 	"chatgpt2api/internal/protocol/filter"
 	"chatgpt2api/internal/upstream/chatgpt"
@@ -38,6 +39,7 @@ import (
 type App struct {
 	Config  *config.BootstrapConfig
 	DB      *database.Database
+	ImageDB *imagedb.Database
 	Handler http.Handler
 	Deps    api.Dependencies
 	stopCh  chan struct{}
@@ -117,12 +119,18 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	filterSvc := filter.NewService(settingsSvc)
 	chatSvc := chat.NewService(settingsSvc, accountSvc, catalogSvc, filterSvc, upstreamClient)
 
-	imgStorageSvc, err := imagestorage.NewService(cfg.DataDir, settingsSvc)
+	imageDB, err := imagedb.Open(cfg.DataDir)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	imgTaskSvc := imagetask.NewService(cfg.DataDir, settingsSvc, accountSvc, catalogSvc, imgStorageSvc, filterSvc, upstreamClient)
+	imgStorageSvc, err := imagestorage.NewService(cfg.DataDir, imageDB, settingsSvc)
+	if err != nil {
+		_ = imageDB.Close()
+		_ = db.Close()
+		return nil, err
+	}
+	imgTaskSvc := imagetask.NewService(imageDB, settingsSvc, accountSvc, catalogSvc, imgStorageSvc, filterSvc, upstreamClient)
 	imgTaskSvc.SetProxySlotAcquirer(proxySvc.AcquireImageSlot)
 	chatSvc.SetImageGenerator(func(ctx context.Context, model, prompt string) (string, string, error) {
 		res, err := imgTaskSvc.GenerateSync(ctx, imagetask.GenerateRequest{
@@ -156,6 +164,7 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	})
 	editableSvc, err := editablefile.NewService(db.GORM, cfg.DataDir, settingsSvc, accountSvc, upstreamClient)
 	if err != nil {
+		_ = imageDB.Close()
 		_ = db.Close()
 		return nil, err
 	}
@@ -164,13 +173,15 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	metricsSvc.SetImageStorageStatsProvider(imgStorageSvc.StorageStats)
 	promptSvc, err := prompt.NewService(db.GORM)
 	if err != nil {
+		_ = imageDB.Close()
 		_ = db.Close()
 		return nil, err
 	}
-	backupSvc := backup.NewService(db, cfg.DataDir, settingsSvc)
+	backupSvc := backup.NewService(db, imageDB, cfg.DataDir, settingsSvc)
 	retentionSvc := retention.NewService(callLogSvc, imgStorageSvc)
 	webHandler, err := webui.NewHandler(cfg.WebDir)
 	if err != nil {
+		_ = imageDB.Close()
 		_ = db.Close()
 		return nil, err
 	}
@@ -198,6 +209,7 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	return &App{
 		Config:  cfg,
 		DB:      db,
+		ImageDB: imageDB,
 		Handler: api.NewRouter(deps),
 		Deps:    deps,
 		stopCh:  make(chan struct{}),
@@ -263,5 +275,6 @@ func (a *App) Shutdown() {
 	close(a.stopCh)
 	a.Deps.ImageTask.Stop()
 	_ = a.Deps.Metrics.SyncIncremental()
+	_ = a.ImageDB.Close()
 	_ = a.DB.Close()
 }

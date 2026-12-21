@@ -24,6 +24,9 @@ func mountPromptRoutes(r chi.Router, d Dependencies) {
 		r.Post("/api/admin/prompt-sources/refresh", func(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSON(w, http.StatusOK, d.Prompt.RefreshAll(r.Context()))
 		})
+		r.Post("/api/admin/prompt-sources/refresh-failed", func(w http.ResponseWriter, r *http.Request) {
+			httpx.WriteJSON(w, http.StatusOK, d.Prompt.RefreshFailed(r.Context()))
+		})
 		r.Post("/api/admin/prompt-sources/{source_id}/refresh", func(w http.ResponseWriter, r *http.Request) {
 			view, err := d.Prompt.RefreshSource(r.Context(), chi.URLParam(r, "source_id"))
 			if err != nil {

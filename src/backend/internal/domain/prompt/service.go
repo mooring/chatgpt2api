@@ -71,17 +71,21 @@ type PromptSourceView struct {
 	LastFetchMs *int64 `json:"last_fetch_ms"`
 }
 
+type fetchFunc func(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, proxyURL string, skipSSLVerify bool) ([]byte, string, error)
+
 type Service struct {
 	db           *gorm.DB
 	bundledItems []PromptItem
 	mu           sync.Mutex
 	fetchMs      map[string]int64
+	fetch        fetchFunc
 }
 
 func NewService(db *gorm.DB) (*Service, error) {
 	s := &Service{
 		db:      db,
 		fetchMs: make(map[string]int64),
+		fetch:   tlsclient.FetchBounded,
 	}
 	s.parseBundled()
 	if err := s.ensureDefaultSources(); err != nil {
@@ -320,7 +324,7 @@ func (s *Service) GetLibrary() map[string]any {
 	items := make([]PromptItem, 0, len(s.bundledItems))
 	sources := make([]PromptSourceView, 0, len(rows))
 	sourceErrors := []map[string]string{}
-	enabledCount, cachedCount, errCount, succCount := 0, 0, 0, 0
+	enabledCount, cachedCount, errCount, succCount, pendingCount := 0, 0, 0, 0, 0
 
 	s.mu.Lock()
 	fetchSnapshot := make(map[string]int64, len(s.fetchMs))
@@ -354,6 +358,7 @@ func (s *Service) GetLibrary() map[string]any {
 		} else if cached {
 			succCount++
 		} else {
+			pendingCount++
 			state, label, tone = "pending", "待同步", "warning"
 		}
 		lastSync := ""
@@ -399,10 +404,12 @@ func (s *Service) GetLibrary() map[string]any {
 	rev := hex.EncodeToString(sum[:])[:16]
 
 	summaryStatus, summaryTone := "success", "success"
-	if errCount > 0 && succCount > 0 {
+	if errCount > 0 && (succCount > 0 || pendingCount > 0) {
 		summaryStatus, summaryTone = "partial", "warning"
 	} else if errCount > 0 {
 		summaryStatus, summaryTone = "failed", "danger"
+	} else if pendingCount > 0 {
+		summaryStatus, summaryTone = "partial", "warning"
 	}
 
 	return map[string]any{
@@ -411,7 +418,7 @@ func (s *Service) GetLibrary() map[string]any {
 		"revision":              rev,
 		"registry_revision":     rev,
 		"registry_generated_at": now,
-		"synced":                errCount == 0,
+		"synced":                errCount == 0 && pendingCount == 0,
 		"prompt_count":          len(items),
 		"source_count":          len(sources),
 		"enabled_source_count":  enabledCount,
@@ -420,10 +427,11 @@ func (s *Service) GetLibrary() map[string]any {
 		"sync_summary": map[string]any{
 			"status":    summaryStatus,
 			"tone":      summaryTone,
-			"total":     len(sources),
+			"total":     enabledCount,
 			"succeeded": succCount,
+			"pending":   pendingCount,
 			"failed":    errCount,
-			"message":   fmt.Sprintf("共 %d 个源，已同步 %d，失败 %d", len(sources), succCount, errCount),
+			"message":   fmt.Sprintf("共 %d 个源，已同步 %d，待同步 %d，失败 %d", enabledCount, succCount, pendingCount, errCount),
 		},
 		"source_errors": sourceErrors,
 		"items":         items,
@@ -463,7 +471,16 @@ func (s *Service) RefreshSource(ctx context.Context, sourceID string) (map[strin
 
 func (s *Service) RefreshAll(ctx context.Context) map[string]any {
 	var rows []database.PromptSource
-	_ = s.db.Where("enabled = ?", true).Find(&rows).Error
+	_ = s.db.Where("enabled = ?", true).Order("id asc").Find(&rows).Error
+	for i := range rows {
+		s.refreshOneRow(ctx, &rows[i])
+	}
+	return s.GetLibrary()
+}
+
+func (s *Service) RefreshFailed(ctx context.Context) map[string]any {
+	var rows []database.PromptSource
+	_ = s.db.Where("enabled = ? AND last_error <> ?", true, "").Order("id asc").Find(&rows).Error
 	for i := range rows {
 		s.refreshOneRow(ctx, &rows[i])
 	}
@@ -481,7 +498,7 @@ func (s *Service) refreshOneRow(ctx context.Context, row *database.PromptSource)
 		return
 	}
 	start := time.Now()
-	data, _, err := tlsclient.FetchBounded(ctx, row.UpstreamURL, 8<<20, 25*time.Second, "", false)
+	data, _, err := s.fetch(ctx, row.UpstreamURL, 8<<20, 25*time.Second, "", false)
 	elapsed := time.Since(start).Milliseconds()
 	s.mu.Lock()
 	s.fetchMs[row.ID] = elapsed
