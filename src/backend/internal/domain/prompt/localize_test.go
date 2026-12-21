@@ -93,8 +93,8 @@ func TestSyncDownloadsPreviewImagesLocally(t *testing.T) {
 	if _, err := svc.RefreshSource(context.Background(), "awesome-gpt4o-image-prompts"); err != nil {
 		t.Fatal(err)
 	}
-	if got := downloads.Load() - before; got != 1 { // only the broken one retries
-		t.Fatalf("expected 1 retry download, got %d", got)
+	if got := downloads.Load() - before; got != 2 { // broken one: with referer, then bare retry
+		t.Fatalf("expected 2 retry downloads, got %d", got)
 	}
 
 	// Serving reads the local file and rejects traversal.
