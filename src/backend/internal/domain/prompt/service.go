@@ -29,6 +29,11 @@ var (
 	mdCodeBlockRe     = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_-]*)\\s*\\n(.*?)```")
 	mdImgRe           = regexp.MustCompile(`!\[[^\]]*\]\((https?://[^)\s]+)\)`)
 	htmlImgRe         = regexp.MustCompile(`(?i)<img[^>]+src=["'](https?://[^"']+)["']`)
+	// Labeled inline-code prompt, e.g. ImgEdify/Awesome-GPT4o-Image-Prompts:
+	// - **提示词文本：** `...prompt, possibly multiline...`
+	mdLabeledPromptRe = regexp.MustCompile("(?s)-\\s*\\*\\*(?:提示词文本|提示词|Prompt(?:\\s*Text)?)[:：]\\*\\*\\s*`(.*?)`\\s*(?:\n-\\s*\\*\\*|\n---|\\z)")
+	mdAuthorRe        = regexp.MustCompile(`-\s*\*\*(?:作者|Author)[:：]\*\*\s*\[([^\]]+)\]\((https?://[^)\s]+)\)`)
+	mdModelRe         = regexp.MustCompile(`-\s*\*\*(?:模型|Model)[:：]\*\*\s*(\S+)`)
 )
 
 type PromptItem struct {
@@ -262,11 +267,15 @@ func ParseMarkdownPrompts(markdown, sourceID, sourceName, homepage string) []Pro
 			bodyEnd = matches[i+1][0]
 		}
 		section := markdown[bodyStart:bodyEnd]
-		codeMatch := mdCodeBlockRe.FindStringSubmatch(section)
-		if len(codeMatch) < 2 {
+		promptText := ""
+		if codeMatch := mdCodeBlockRe.FindStringSubmatch(section); len(codeMatch) >= 2 {
+			promptText = strings.TrimSpace(codeMatch[1])
+		} else if labeled := mdLabeledPromptRe.FindStringSubmatch(section); len(labeled) >= 2 {
+			promptText = strings.TrimSpace(labeled[1])
+		}
+		if promptText == "" {
 			continue
 		}
-		promptText := strings.TrimSpace(codeMatch[1])
 		if len(promptText) < 10 {
 			continue
 		}
@@ -276,6 +285,13 @@ func ParseMarkdownPrompts(markdown, sourceID, sourceName, homepage string) []Pro
 		} else if m := htmlImgRe.FindStringSubmatch(section); len(m) > 1 {
 			preview = m[1]
 		}
+		author, link, model := "", homepage, ""
+		if m := mdAuthorRe.FindStringSubmatch(section); len(m) > 2 {
+			author, link = strings.TrimSpace(m[1]), m[2]
+		}
+		if m := mdModelRe.FindStringSubmatch(section); len(m) > 1 {
+			model = strings.TrimSpace(m[1])
+		}
 		out = append(out, PromptItem{
 			ID:                 fmt.Sprintf("%s-md-%d", sourceID, len(out)+1),
 			SourceID:           sourceID,
@@ -283,7 +299,9 @@ func ParseMarkdownPrompts(markdown, sourceID, sourceName, homepage string) []Pro
 			Title:              title,
 			Prompt:             promptText,
 			Preview:            preview,
-			Link:               homepage,
+			Link:               link,
+			Author:             author,
+			ImageModel:         model,
 			Tags:               []string{},
 			ReferenceImageURLs: []string{},
 			ImageMode:          "generate",

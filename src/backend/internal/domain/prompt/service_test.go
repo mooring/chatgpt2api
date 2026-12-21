@@ -146,3 +146,34 @@ func TestPromptSourceSingleAndFailedRefresh(t *testing.T) {
 		t.Fatalf("expected library not fully synced while pending/failed sources remain")
 	}
 }
+
+func TestParseMarkdownPromptsLabeledInlineCode(t *testing.T) {
+	// ImgEdify/Awesome-GPT4o-Image-Prompts format: no fenced blocks, the prompt
+	// is inline code after a bold label and may span multiple lines.
+	md := "## 可用提示词\n\n### 目录\n1. [Claw Machine](#claw-machine)\n\n" +
+		"### Claw Machine\n\nA premium claw machine render.\n\n" +
+		"- **模型：** gpt4o\n" +
+		"- **提示词文本：** `A high-end 3D render of a premium claw machine,\nfilled with chocolate bars and plush cows.`\n" +
+		"- **示例图片：** \n<img src=\"https://cdn.example.com/claw.jpeg\" alt=\"Claw Machine\" height=\"400\">\n\n" +
+		"- **作者：** [Amira Zairi](https://x.com/azed_ai/status/123)\n---\n\n" +
+		"### Q 版角色卡\n\n- **模型：** gpt4o\n" +
+		"- **提示词文本：** `画一张现代 UI 卡片，中央展示 Q 版 3D 角色。`\n" +
+		"- **示例图片：** \n<img src=\"https://cdn.example.com/q.jpeg\" alt=\"Q\" height=\"400\">\n\n" +
+		"- **作者：** [歸藏](https://x.com/op7418/status/456)\n"
+	parsed := ParseMarkdownPrompts(md, "awesome-gpt4o-image-prompts", "Awesome GPT-4o Image Prompts", "https://github.com/ImgEdify/Awesome-GPT4o-Image-Prompts")
+	if len(parsed) != 2 {
+		t.Fatalf("expected 2 labeled-inline prompts, got %d: %+v", len(parsed), parsed)
+	}
+	first := parsed[0]
+	if first.Title != "Claw Machine" || first.Preview != "https://cdn.example.com/claw.jpeg" ||
+		first.Author != "Amira Zairi" || first.Link != "https://x.com/azed_ai/status/123" ||
+		first.ImageModel != "gpt4o" {
+		t.Fatalf("unexpected first item metadata: %+v", first)
+	}
+	if first.Prompt != "A high-end 3D render of a premium claw machine,\nfilled with chocolate bars and plush cows." {
+		t.Fatalf("unexpected multiline prompt text: %q", first.Prompt)
+	}
+	if parsed[1].Title != "Q 版角色卡" || parsed[1].Author != "歸藏" {
+		t.Fatalf("unexpected second item: %+v", parsed[1])
+	}
+}
