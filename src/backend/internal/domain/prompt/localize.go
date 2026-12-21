@@ -148,7 +148,13 @@ func (s *Service) localizeItemImages(ctx context.Context, items []PromptItem, re
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			local := ""
-			if data, ct, err := s.fetchImage(ctx, rawURL, referer, s.resourceProxy()); err == nil {
+			data, ct, err := s.fetchImage(ctx, rawURL, referer, s.resourceProxy())
+			if err != nil && referer != "" {
+				// Some CDNs 403 hotlinks from foreign referers (YouMind
+				// cms-assets vs a github.com homepage): retry bare.
+				data, ct, err = s.fetchImage(ctx, rawURL, "", s.resourceProxy())
+			}
+			if err == nil {
 				if ext, _, ok := detectImageExt(data, ct); ok {
 					name := promptImageName(rawURL, ext)
 					tmp := filepath.Join(dir, name+".tmp")
