@@ -31,6 +31,7 @@ export type GalleryFileCardSignatureInput = {
   timeRemaining: string
   genboxPushEnabled: boolean
   genboxBusy: boolean
+  neverExpireBusy: boolean
 }
 
 function signatureValue(value: unknown): string {
@@ -87,6 +88,8 @@ export function galleryFileCardSignature(file: GalleryFile, input: GalleryFileCa
     input.previewable ? 1 : 0,
     input.copied ? 1 : 0,
     file.expired ? 1 : 0,
+    file.never_expire ? 1 : 0,
+    input.neverExpireBusy ? 1 : 0,
     input.storageLabel,
     input.sizeLabel,
     input.dimensions,

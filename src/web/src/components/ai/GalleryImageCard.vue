@@ -26,12 +26,22 @@
           @update:model-value="handleSelect"
         />
         <span v-if="file.expired" class="media-badge danger">已过期</span>
+        <span v-else-if="file.never_expire" class="media-badge never-expire">永不过期</span>
         <span v-else class="media-badge">{{ storageLabel }}</span>
       </div>
 
       <div class="media-overlay">
         <button class="overlay-btn" title="复制链接" @click.stop="handleCopy">
           <Icon :icon="copied ? 'lucide:check' : 'lucide:copy'" />
+        </button>
+        <button
+          class="overlay-btn"
+          :class="{ 'is-active': file.never_expire, 'is-busy': neverExpireBusy }"
+          :disabled="neverExpireBusy"
+          :title="file.never_expire ? '取消永不过期' : '设为永不过期'"
+          @click.stop="handleToggleNeverExpire"
+        >
+          <Icon :icon="neverExpireBusy ? 'lucide:loader-circle' : 'lucide:infinity'" :class="{ 'animate-spin': neverExpireBusy }" />
         </button>
         <button class="overlay-btn" title="编辑标签" @click.stop="handleEditTags">
           <Icon icon="lucide:tag" />
@@ -108,6 +118,7 @@ const props = defineProps<{
   genboxPushEnabled: boolean
   genboxBusy: boolean
   genboxStatusLabel: string
+  neverExpireBusy: boolean
 }>()
 
 const emit = defineEmits<{
@@ -118,6 +129,7 @@ const emit = defineEmits<{
   (e: 'edit-tags', file: GalleryFile): void
   (e: 'download', file: GalleryFile): void
   (e: 'genbox-push', file: GalleryFile): void
+  (e: 'toggle-never-expire', file: GalleryFile): void
   (e: 'delete', file: GalleryFile): void
   (e: 'tag-click', tag: string): void
 }>()
@@ -144,6 +156,10 @@ function handleEditTags() {
 
 function handleDownload() {
   emit('download', props.file)
+}
+
+function handleToggleNeverExpire() {
+  emit('toggle-never-expire', props.file)
 }
 
 function handleGenBoxPush() {
@@ -258,6 +274,11 @@ function handleTagClick(tag: string) {
   backdrop-filter: blur(8px);
 }
 
+.media-badge.never-expire {
+  background: hsl(142 71% 35%);
+  color: white;
+}
+
 .media-badge.danger {
   background: hsl(0 84.2% 60.2%);
   color: white;
@@ -298,6 +319,11 @@ function handleTagClick(tag: string) {
   transform: translateY(-1px);
   background: var(--gallery-float-hover-bg);
   color: var(--gallery-float-hover-fg);
+}
+
+.overlay-btn.is-active {
+  background: hsl(142 71% 35%);
+  color: white;
 }
 
 .overlay-btn.danger:hover {

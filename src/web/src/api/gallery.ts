@@ -31,6 +31,7 @@ export interface GalleryRow {
   expired: boolean
   expires_at: string | null
   expires_in_seconds: number | null
+  never_expire: boolean
   tags: string[]
   storage: GalleryStorage
   local: boolean
@@ -104,6 +105,12 @@ export interface GalleryCleanupResult {
   message: string
 }
 
+export interface GalleryNeverExpireResult {
+  updated: number
+  never_expire: boolean
+  message: string
+}
+
 export interface GalleryHistoryImportItem {
   status: 'imported' | 'duplicate' | 'failed'
   url?: string
@@ -168,6 +175,12 @@ export const galleryApi = {
     }, {
       responseType: 'blob',
     }),
+
+  setNeverExpire: (paths: string[], neverExpire: boolean) =>
+    apiClient.post<{ paths: string[]; never_expire: boolean }, GalleryNeverExpireResult>(
+      '/api/images/never-expire',
+      { paths, never_expire: neverExpire },
+    ),
 
   updateTags: (path: string, tags: string[]) =>
     apiClient.post<{ path: string; tags: string[] }, { ok: boolean; tags: string[] }>('/api/images/tags', {

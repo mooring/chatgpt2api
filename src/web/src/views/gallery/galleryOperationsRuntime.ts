@@ -44,6 +44,7 @@ export function useGalleryOperationsRuntime(options: GalleryOperationsRuntimeOpt
   const targetFreeMb = ref('500')
   const batchBusy = ref(false)
   const genboxPushBusyPath = ref<string | null>(null)
+  const neverExpireBusyPath = ref<string | null>(null)
   const progressRuntime = useOperationProgressRuntime()
   const operationProgress = progressRuntime.state
 
@@ -273,6 +274,41 @@ export function useGalleryOperationsRuntime(options: GalleryOperationsRuntimeOpt
     }
   }
 
+  async function setNeverExpire(paths: string[], neverExpire: boolean) {
+    if (!paths.length) return
+    try {
+      const result = await galleryApi.setNeverExpire(paths, neverExpire)
+      options.toast.success(result.message, neverExpire ? '已设为永不过期' : '已取消永不过期')
+      await options.loadGallery()
+    } catch (error) {
+      options.toast.error(
+        errorMessage(error, neverExpire ? '设置永不过期失败' : '取消永不过期失败'),
+        '操作失败',
+      )
+    }
+  }
+
+  async function handleToggleNeverExpire(file: GalleryFile) {
+    if (neverExpireBusyPath.value) return
+    neverExpireBusyPath.value = file.path
+    try {
+      await setNeverExpire([file.path], !file.never_expire)
+    } finally {
+      neverExpireBusyPath.value = null
+    }
+  }
+
+  async function handleBatchNeverExpire(neverExpire: boolean) {
+    const paths = Array.from(options.selectedPaths.value)
+    if (!paths.length || batchBusy.value) return
+    batchBusy.value = true
+    try {
+      await setNeverExpire(paths, neverExpire)
+    } finally {
+      batchBusy.value = false
+    }
+  }
+
   function deactivate() {
     storageStatsQuery.invalidate()
     isStorageBusy.value = false
@@ -281,6 +317,7 @@ export function useGalleryOperationsRuntime(options: GalleryOperationsRuntimeOpt
   return {
     batchBusy,
     genboxPushBusyPath,
+    neverExpireBusyPath,
     isStorageModalOpen,
     isStorageBusy,
     storageActionMessage,
@@ -298,6 +335,8 @@ export function useGalleryOperationsRuntime(options: GalleryOperationsRuntimeOpt
     handleDeleteSelected,
     handleBatchDownload,
     handleGenBoxPush,
+    handleToggleNeverExpire,
+    handleBatchNeverExpire,
     deactivate,
   }
 }

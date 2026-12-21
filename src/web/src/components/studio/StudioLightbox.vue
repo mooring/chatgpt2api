@@ -44,6 +44,7 @@ const lightboxFile = computed<GalleryFile | null>(() => {
     expired: false,
     expires_at: null,
     expires_in_seconds: null,
+    never_expire: false,
     tags: [],
     storage: 'studio',
     local: Boolean(preview.localPath),

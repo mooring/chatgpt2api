@@ -350,6 +350,8 @@ func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (Ind
 		Local:     storedLocal,
 		WebDAV:    storedWebDAV,
 		SHA256:    hex.EncodeToString(sum[:]),
+		// Generated/imported images never expire unless explicitly unmarked.
+		NeverExpire: true,
 	}
 
 	s.mu.Lock()

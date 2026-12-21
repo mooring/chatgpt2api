@@ -139,6 +139,8 @@ func TestImageRetentionDisabledByDefault(t *testing.T) {
 		}
 	}
 
+	// Generated images never expire by default; unmark to exercise override cleanup.
+	svc.SetNeverExpire([]string{entry.Path}, false)
 	hours := 24
 	res := svc.RetentionCleanup(context.Background(), &hours, false)
 	if res["enabled"] != true || res["removed"] != 1 || res["retention_hours"] != 24 {
@@ -326,5 +328,124 @@ func TestWebDAVMKCOLBeforePut(t *testing.T) {
 	}
 	if paths[2] != "/chatgpt2api/images/2026-12-07/" || paths[3] != "/chatgpt2api/images/2026-12-07/test.png" {
 		t.Fatalf("unexpected WebDAV paths: %v", paths)
+	}
+}
+
+func TestGeneratedImagesNeverExpireByDefault(t *testing.T) {
+	dir := t.TempDir()
+	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(dir, "never.db"))
+	db, err := database.Open(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	settingsSvc, err := settings.NewService(db.GORM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	svc, err := NewService(dir, imageDB, settingsSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	img.Set(0, 0, color.RGBA{G: 255, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	entry, _, err := svc.Save(context.Background(), buf.Bytes(), "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !entry.NeverExpire {
+		t.Fatalf("expected generated image to never expire by default, got %+v", entry)
+	}
+
+	old := time.Now().UTC().Add(-72 * time.Hour).Format(time.RFC3339)
+	svc.mu.Lock()
+	e := svc.index[entry.Path]
+	e.CreatedAt = old
+	svc.index[entry.Path] = e
+	if err := svc.saveIndexLocked(); err != nil {
+		svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	svc.mu.Unlock()
+
+	page := svc.QueryGallery("", "", "", "", 1, 24)
+	if len(page.Items) != 1 || !page.Items[0].NeverExpire || page.Items[0].Expired {
+		t.Fatalf("expected gallery item marked never-expire, got %+v", page.Items)
+	}
+	hours := 24
+	res := svc.RetentionCleanup(context.Background(), &hours, false)
+	if res["removed"] != 0 || svc.QueryGallery("", "", "", "", 1, 24).Total != 1 {
+		t.Fatalf("expected never-expire image to survive retention cleanup, got %+v", res)
+	}
+
+	// Unmarking restores normal retention behavior.
+	svc.SetNeverExpire([]string{entry.Path}, false)
+	res = svc.RetentionCleanup(context.Background(), &hours, false)
+	if res["removed"] != 1 || svc.QueryGallery("", "", "", "", 1, 24).Total != 0 {
+		t.Fatalf("expected unmarked old image to be cleaned, got %+v", res)
+	}
+}
+
+func TestExistingImagesBackfilledNeverExpireOnce(t *testing.T) {
+	dir := t.TempDir()
+	imageDB, err := imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := imagedb.ImageAsset{
+		Path: "2026-01-01/legacy.png", ID: "legacy", Filename: "legacy.png",
+		SizeBytes: 10, CreatedAt: "2026-01-01T00:00:00Z", Date: "2026-01-01",
+		MimeType: "image/png", Local: true, NeverExpire: false,
+	}
+	if err := imageDB.GORM.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a database created before the backfill existed.
+	if err := imageDB.GORM.Where("key = ?", "never_expire_backfill_v1").
+		Delete(&imagedb.Meta{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := imageDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: existing images are marked never-expire exactly once.
+	imageDB, err = imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got imagedb.ImageAsset
+	if err := imageDB.GORM.First(&got, "path = ?", row.Path).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !got.NeverExpire {
+		t.Fatalf("expected existing image backfilled to never-expire, got %+v", got)
+	}
+	// A later explicit unmark must survive restarts.
+	if err := imageDB.GORM.Model(&imagedb.ImageAsset{}).Where("path = ?", row.Path).
+		UpdateColumn("never_expire", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := imageDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	imageDB, err = imagedb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageDB.Close()
+	if err := imageDB.GORM.First(&got, "path = ?", row.Path).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.NeverExpire {
+		t.Fatalf("expected explicit unmark to survive restart, got %+v", got)
 	}
 }

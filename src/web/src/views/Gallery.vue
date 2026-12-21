@@ -76,6 +76,22 @@
             size="xs"
             variant="outline"
             :disabled="selectedCount === 0 || batchBusy"
+            @click="handleBatchNeverExpire(true)"
+          >
+            设为永不过期
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            :disabled="selectedCount === 0 || batchBusy"
+            @click="handleBatchNeverExpire(false)"
+          >
+            取消永不过期
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            :disabled="selectedCount === 0 || batchBusy"
             @click="handleDeleteSelected"
           >
             批量删除
@@ -131,6 +147,7 @@
             :genbox-push-enabled="genboxPushEnabled"
             :genbox-busy="genboxPushBusyPath === file.path"
             :genbox-status-label="genboxStatusLabel(file)"
+            :never-expire-busy="neverExpireBusyPath === file.path"
             @preview="openPreview"
             @select="handleCardSelect"
             @image-error="handleCardImageError"
@@ -138,6 +155,7 @@
             @edit-tags="openTagEditor"
             @download="downloadFile"
             @genbox-push="handleGenBoxPush"
+            @toggle-never-expire="handleToggleNeverExpire"
             @delete="handleDelete"
             @tag-click="setTagFilter"
           />
@@ -445,6 +463,9 @@ const {
   handleBatchDownload,
   genboxPushBusyPath,
   handleGenBoxPush,
+  neverExpireBusyPath,
+  handleToggleNeverExpire,
+  handleBatchNeverExpire,
 } = galleryOperations
 
 function getFileUrl(url: string) {
@@ -471,6 +492,7 @@ function galleryCardSignature(file: GalleryFile) {
     timeRemaining: galleryCardTimeRemaining(file),
     genboxPushEnabled: genboxPushEnabled.value,
     genboxBusy: genboxPushBusyPath.value === file.path,
+    neverExpireBusy: neverExpireBusyPath.value === file.path,
   })
 }
 

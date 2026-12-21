@@ -2,6 +2,8 @@
 
 ## Unreleased
 
++ [新增] 生成（及导入）的图片默认永不过期：新图片入库即标记 `never_expire`，存量图片在首次启动时一次性全部标记；图片管理卡片显示“永不过期”标识并提供单张开关，工具栏支持批量设置/取消，取消标记后恢复按保留周期清理。
+
 + [新增] 后端完整重构为模块化 Go 服务（`src/backend/`，`net/http` + `chi` + `GORM`），前端迁移至 `src/web/` 并默认通过 `go:embed` 嵌入单一二进制（支持 `--web-dir` / `CHATGPT2API_WEB_DIR` 覆盖）。
 + [新增] 根目录 `Makefile` 统一管理前后端构建、检查、测试、打包与服务安装；新增 `systemd`、`OpenRC`、macOS `launchd (.plist)` 三套原生服务管理模板。
 + [新增] 支持 CLI 参数 `--env-file` / `-e` 指定 `.env` 基础设施启动配置，其余业务配置统一由 Web 界面管理并入库。

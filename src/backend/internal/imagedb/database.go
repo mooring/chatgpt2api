@@ -23,6 +23,7 @@ const (
 	fileName                  = "image_data.db"
 	legacyImageStorageMetaKey = "legacy_image_storage_json_imported"
 	legacyImageTasksMetaKey   = "legacy_image_tasks_json_imported"
+	neverExpireBackfillKey    = "never_expire_backfill_v1"
 )
 
 // Database is the dedicated SQLite image database physically separate from
@@ -159,6 +160,10 @@ func Open(dataDir string) (*Database, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+	if err := d.backfillNeverExpire(); err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -248,6 +253,29 @@ func readLegacyJSON(path string, target any) (bool, error) {
 		return false, fmt.Errorf("parse legacy image JSON %s: %w", filepath.Base(path), err)
 	}
 	return true, nil
+}
+
+// backfillNeverExpire marks every existing Image Asset as never-expire exactly
+// once. The meta landmark keeps a later explicit unmark (gallery toggle) from
+// being reverted on restart.
+func (d *Database) backfillNeverExpire() error {
+	done, err := hasMeta(d.GORM, neverExpireBackfillKey)
+	if err != nil {
+		return fmt.Errorf("read image database metadata: %w", err)
+	}
+	if done {
+		return nil
+	}
+	return d.GORM.Transaction(func(tx *gorm.DB) error {
+		if ok, err := hasMeta(tx, neverExpireBackfillKey); err != nil || ok {
+			return err
+		}
+		if err := tx.Model(&ImageAsset{}).Where("never_expire = ?", false).
+			UpdateColumn("never_expire", true).Error; err != nil {
+			return fmt.Errorf("backfill never-expire image assets: %w", err)
+		}
+		return markMeta(tx, neverExpireBackfillKey)
+	})
 }
 
 func (d *Database) importLegacyJSON(dataDir string) error {

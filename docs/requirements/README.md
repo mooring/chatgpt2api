@@ -29,6 +29,7 @@ requirements may move to `archive/` after links and this index are updated.
 
 ## Active requirements
 
+- [`0008-generated-images-never-expire.md`](0008-generated-images-never-expire.md) — generated images are stored never-expire by default, existing assets backfilled once, gallery toggle/batch actions (`pending-verification`).
 - [`0007-image-data-sqlite-database.md`](0007-image-data-sqlite-database.md) — image tasks and image catalog move to the dedicated `DATA_DIR/image_data.db` SQLite Image Database with one-time legacy JSON import (`pending-verification`).
 - [`0006-prompt-source-single-and-failed-sync.md`](0006-prompt-source-single-and-failed-sync.md) — per-source sync and failed-only retry for prompt sources, including pending summary accounting (`pending-verification`).
 - [`0005-image-cache-cleanup-period.md`](0005-image-cache-cleanup-period.md) — image retention period reuses `image_retention_hours`, with `0` as the default disabled state (`pending-verification`).
