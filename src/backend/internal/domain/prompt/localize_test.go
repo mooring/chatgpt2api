@@ -37,7 +37,7 @@ func TestSyncDownloadsPreviewImagesLocally(t *testing.T) {
 		return []byte(md), "text/markdown", nil
 	}
 	var downloads atomic.Int32
-	svc.fetchImage = func(ctx context.Context, rawURL, referer string) ([]byte, string, error) {
+	svc.fetchImage = func(ctx context.Context, rawURL, referer, proxyURL string) ([]byte, string, error) {
 		downloads.Add(1)
 		if strings.Contains(rawURL, "gone") {
 			return nil, "", errors.New("HTTP 404")
@@ -104,5 +104,18 @@ func TestSyncDownloadsPreviewImagesLocally(t *testing.T) {
 	}
 	if _, _, err := svc.ReadPromptImage("../prompt.db"); err == nil {
 		t.Fatal("traversal must be rejected")
+	}
+}
+
+func TestResolvePreviewURLRelative(t *testing.T) {
+	base := "https://raw.githubusercontent.com/davidwu-888/gpt-image2-prompts/main/prompts.json"
+	if got := resolvePreviewURL("images/1.png", base); got != "https://raw.githubusercontent.com/davidwu-888/gpt-image2-prompts/main/images/1.png" {
+		t.Fatalf("relative: %q", got)
+	}
+	if got := resolvePreviewURL("/banana-prompt-quicker/images/food.jpg", ""); got != "https://cdn.jsdelivr.net/gh/glidea/banana-prompt-quicker@main/images/food.jpg" {
+		t.Fatalf("bundled: %q", got)
+	}
+	if got := resolvePreviewURL("https://pbs.twimg.com/x.jpg", base); got != "https://pbs.twimg.com/x.jpg" {
+		t.Fatalf("absolute changed: %q", got)
 	}
 }

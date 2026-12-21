@@ -131,7 +131,12 @@ func SafeHTTPClient(timeout time.Duration, proxyURL string, skipSSLVerify bool, 
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: skipSSLVerify},
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	}
+	// With a proxy, the proxy resolves and dials the target; the SSRF dial
+	// guard would only see (and reject) the proxy's own address, so it only
+	// applies to direct connections. Target URL validation still runs.
+	if strings.TrimSpace(proxyURL) == "" {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
@@ -149,7 +154,7 @@ func SafeHTTPClient(timeout time.Duration, proxyURL string, skipSSLVerify bool, 
 				return nil, fmt.Errorf("%w: no DNS records for %s", ErrBlockedURL, host)
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
+		}
 	}
 	if strings.TrimSpace(proxyURL) != "" {
 		if pu, err := url.Parse(strings.TrimSpace(proxyURL)); err == nil {

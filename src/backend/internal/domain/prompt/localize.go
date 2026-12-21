@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,12 +72,47 @@ func detectImageExt(data []byte, contentType string) (string, string, bool) {
 // display address blank (never the network URL) and keeps the source in
 // PreviewSource so the next sync retries. Returns localized/failed counts
 // over distinct URLs.
-func (s *Service) localizeItemImages(ctx context.Context, items []PromptItem, referer string) (int, int) {
+// resolvePreviewURL turns a relative preview path into an absolute URL
+// against the prompt-source document URL. Bundled-library previews use the
+// banana-prompt-quicker site path, whose images live in that GitHub repo.
+func resolvePreviewURL(raw, baseURL string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || isRemoteURL(raw) || strings.HasPrefix(raw, "/prompt-images/") {
+		return raw
+	}
+	if strings.HasPrefix(raw, "/banana-prompt-quicker/") {
+		return "https://cdn.jsdelivr.net/gh/glidea/banana-prompt-quicker@main/" + strings.TrimPrefix(raw, "/banana-prompt-quicker/")
+	}
+	if base, err := url.Parse(baseURL); err == nil && base.Host != "" {
+		if ref, err := url.Parse(raw); err == nil {
+			return base.ResolveReference(ref).String()
+		}
+	}
+	return raw
+}
+
+// LocalizeBundled downloads bundled-library preview images locally.
+func (s *Service) LocalizeBundled(ctx context.Context) {
+	s.mu.Lock()
+	items := s.bundledItems
+	s.mu.Unlock()
+	if len(items) == 0 {
+		return
+	}
+	s.localizeItemImages(ctx, items, "https://glidea.github.io/banana-prompt-quicker/", "")
+}
+
+func (s *Service) localizeItemImages(ctx context.Context, items []PromptItem, referer, baseURL string) (int, int) {
 	dir := s.promptImageDir()
 	if dir == "" {
 		return 0, 0
 	}
-	type job struct{ url string }
+	for i := range items {
+		items[i].Preview = resolvePreviewURL(items[i].Preview, baseURL)
+		for j := range items[i].ReferenceImageURLs {
+			items[i].ReferenceImageURLs[j] = resolvePreviewURL(items[i].ReferenceImageURLs[j], baseURL)
+		}
+	}
 	urls := map[string]struct{}{}
 	for _, it := range items {
 		if isRemoteURL(it.Preview) {
@@ -108,7 +144,7 @@ func (s *Service) localizeItemImages(ctx context.Context, items []PromptItem, re
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			local := ""
-			if data, ct, err := s.fetchImage(ctx, rawURL, referer); err == nil {
+			if data, ct, err := s.fetchImage(ctx, rawURL, referer, s.resourceProxy()); err == nil {
 				if ext, _, ok := detectImageExt(data, ct); ok {
 					name := promptImageName(rawURL, ext)
 					tmp := filepath.Join(dir, name+".tmp")

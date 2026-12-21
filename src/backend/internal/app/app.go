@@ -181,6 +181,10 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	metricsSvc := metrics.NewService(db, settingsSvc, accountSvc, monitorSvc)
 	metricsSvc.SetImageStorageStatsProvider(imgStorageSvc.StorageStats)
 	promptSvc, err := prompt.NewService(db.GORM, cfg.DataDir)
+	if err == nil {
+		promptSvc.SetProxyProvider(func() string { return settingsSvc.Get().ProxyRuntime.ResourceProxyURL })
+		go promptSvc.LocalizeBundled(context.Background())
+	}
 	if err != nil {
 		_ = imageDB.Close()
 		_ = db.Close()

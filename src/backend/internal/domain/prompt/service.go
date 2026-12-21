@@ -79,7 +79,7 @@ type PromptSourceView struct {
 
 type fetchFunc func(ctx context.Context, rawURL string, maxBytes int64, timeout time.Duration, proxyURL string, skipSSLVerify bool) ([]byte, string, error)
 
-type fetchImageFunc func(ctx context.Context, rawURL, referer string) ([]byte, string, error)
+type fetchImageFunc func(ctx context.Context, rawURL, referer, proxyURL string) ([]byte, string, error)
 
 type Service struct {
 	db           *gorm.DB
@@ -89,6 +89,18 @@ type Service struct {
 	fetchMs      map[string]int64
 	fetch        fetchFunc
 	fetchImage   fetchImageFunc
+	proxyURL     func() string
+}
+
+// SetProxyProvider supplies the resource proxy URL used for prompt-source
+// and preview-image downloads (empty = direct).
+func (s *Service) SetProxyProvider(fn func() string) { s.proxyURL = fn }
+
+func (s *Service) resourceProxy() string {
+	if s.proxyURL == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.proxyURL())
 }
 
 func NewService(db *gorm.DB, dataDir ...string) (*Service, error) {
@@ -96,8 +108,8 @@ func NewService(db *gorm.DB, dataDir ...string) (*Service, error) {
 		db:      db,
 		fetchMs: make(map[string]int64),
 		fetch:   tlsclient.FetchBounded,
-		fetchImage: func(ctx context.Context, rawURL, referer string) ([]byte, string, error) {
-			return tlsclient.FetchBrowserImage(ctx, rawURL, referer, 20<<20, 30*time.Second, "")
+		fetchImage: func(ctx context.Context, rawURL, referer, proxyURL string) ([]byte, string, error) {
+			return tlsclient.FetchBrowserImage(ctx, rawURL, referer, 20<<20, 30*time.Second, proxyURL)
 		},
 	}
 	if len(dataDir) > 0 {
@@ -518,6 +530,9 @@ func (s *Service) RefreshFailed(ctx context.Context) map[string]any {
 
 func (s *Service) refreshOneRow(ctx context.Context, row *database.PromptSource) {
 	now := time.Now().UTC()
+	if row.Kind == "bundled" {
+		s.LocalizeBundled(ctx)
+	}
 	if row.Kind == "bundled" || strings.TrimSpace(row.UpstreamURL) == "" {
 		row.LastStatus = "synced"
 		row.LastError = ""
@@ -527,7 +542,7 @@ func (s *Service) refreshOneRow(ctx context.Context, row *database.PromptSource)
 		return
 	}
 	start := time.Now()
-	data, _, err := s.fetch(ctx, row.UpstreamURL, 8<<20, 25*time.Second, "", false)
+	data, _, err := s.fetch(ctx, row.UpstreamURL, 8<<20, 60*time.Second, s.resourceProxy(), false)
 	elapsed := time.Since(start).Milliseconds()
 	s.mu.Lock()
 	s.fetchMs[row.ID] = elapsed
@@ -560,7 +575,7 @@ func (s *Service) refreshOneRow(ctx context.Context, row *database.PromptSource)
 		return
 	}
 
-	localized, failed := s.localizeItemImages(ctx, items, row.Homepage)
+	localized, failed := s.localizeItemImages(ctx, items, row.Homepage, row.UpstreamURL)
 	snap, _ := json.Marshal(items)
 	row.SnapshotJSON = string(snap)
 	row.ItemCount = len(items)
