@@ -119,3 +119,19 @@ func TestResolvePreviewURLRelative(t *testing.T) {
 		t.Fatalf("absolute changed: %q", got)
 	}
 }
+
+func TestParseMarkdownPromptsSkipsBadgePreview(t *testing.T) {
+	md := "### No. 1: VR 头显爆炸视图海报\n\n" +
+		"![Language-EN](https://img.shields.io/badge/Language-EN-blue)\n" +
+		"![Featured](https://img.shields.io/badge/Featured-gold)\n\n" +
+		"#### 📝 提示词\n\n```\na premium VR headset exploded view poster prompt\n```\n\n" +
+		"#### 🖼️ 生成图片\n\n<div align=\"center\">\n" +
+		"<img src=\"https://cms-assets.youmind.com/media/123_abc.jpg\" width=\"700\">\n</div>\n"
+	items := ParseMarkdownPrompts(md, "youmind", "YouMind", "")
+	if len(items) != 1 {
+		t.Fatalf("items=%d", len(items))
+	}
+	if items[0].Preview != "https://cms-assets.youmind.com/media/123_abc.jpg" {
+		t.Fatalf("preview picked badge/placeholder: %q", items[0].Preview)
+	}
+}

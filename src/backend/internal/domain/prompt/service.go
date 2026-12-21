@@ -302,12 +302,7 @@ func ParseMarkdownPrompts(markdown, sourceID, sourceName, homepage string) []Pro
 		if len(promptText) < 10 {
 			continue
 		}
-		preview := ""
-		if m := mdImgRe.FindStringSubmatch(section); len(m) > 1 {
-			preview = m[1]
-		} else if m := htmlImgRe.FindStringSubmatch(section); len(m) > 1 {
-			preview = m[1]
-		}
+		preview := pickSectionPreview(section)
 		author, link, model := "", homepage, ""
 		if m := mdAuthorRe.FindStringSubmatch(section); len(m) > 2 {
 			author, link = strings.TrimSpace(m[1]), m[2]
@@ -331,6 +326,52 @@ func ParseMarkdownPrompts(markdown, sourceID, sourceName, homepage string) []Pro
 		})
 	}
 	return out
+}
+
+// pickSectionPreview chooses the prompt's generated image from a Markdown
+// section, skipping badge/placeholder images (shields.io language/featured
+// badges sit above the prompt in YouMind READMEs) and preferring the first
+// image under a generated-image heading when present.
+func pickSectionPreview(section string) string {
+	type img struct {
+		pos int
+		url string
+	}
+	var imgs []img
+	for _, m := range mdImgRe.FindAllStringSubmatchIndex(section, -1) {
+		imgs = append(imgs, img{m[0], section[m[2]:m[3]]})
+	}
+	for _, m := range htmlImgRe.FindAllStringSubmatchIndex(section, -1) {
+		imgs = append(imgs, img{m[0], section[m[2]:m[3]]})
+	}
+	sort.Slice(imgs, func(i, j int) bool { return imgs[i].pos < imgs[j].pos })
+	genPos := -1
+	for _, marker := range []string{"生成图片", "生成图像", "Generated Image", "generated image", "🖼"} {
+		if idx := strings.Index(section, marker); idx >= 0 && (genPos < 0 || idx < genPos) {
+			genPos = idx
+		}
+	}
+	first := ""
+	for _, im := range imgs {
+		if isBadgeImageURL(im.url) {
+			continue
+		}
+		if first == "" {
+			first = im.url
+		}
+		if genPos >= 0 && im.pos > genPos {
+			return im.url
+		}
+	}
+	return first
+}
+
+func isBadgeImageURL(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, "img.shields.io") ||
+		strings.Contains(lower, "shields.io/badge") ||
+		strings.Contains(lower, "/badge/") ||
+		strings.Contains(lower, "badge.svg")
 }
 
 func ParseJSONPrompts(data []byte, sourceID, sourceName string) ([]PromptItem, error) {
