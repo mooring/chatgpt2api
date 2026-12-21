@@ -42,6 +42,11 @@ export function accountRowSignature(item: Account): string {
     item.success_count,
     item.failure_count,
     item.image_inflight,
+    item.upload_inflight,
+    item.cooldown_kind,
+    item.cooldown_until,
+    item.cooldown_reason,
+    item.daily_image_count,
     item.enabled ? 1 : 0,
     item.available ? 1 : 0,
     item.access_token_status,
@@ -88,6 +93,31 @@ export function formatAccountDate(timestampSeconds?: number | null): string {
   const value = Number(timestampSeconds || 0)
   if (!Number.isFinite(value) || value <= 0) return '-'
   return formatDateTime(value)
+}
+
+const cooldownReasonLabels: Record<string, string> = {
+  image_quota: '图片额度限制',
+  image_frequency: '图片频率限制',
+  http_429: '上游限流',
+  upload_limit: '上传限制',
+  probe_transient: '探活瞬时失败',
+  policy_refusal: '内容政策拒绝',
+}
+
+export function accountCooldownText(item: Account, nowMs: number = Date.now()): string {
+  if (!item.cooldown_kind || !item.cooldown_until) return ''
+  const remainSecs = Math.max(0, item.cooldown_until - Math.floor(nowMs / 1000))
+  if (remainSecs <= 0) return ''
+  const hours = Math.floor(remainSecs / 3600)
+  const minutes = Math.floor((remainSecs % 3600) / 60)
+  const remain = hours > 0
+    ? `${hours}小时${minutes}分`
+    : minutes > 0
+      ? `${minutes}分钟`
+      : `${remainSecs}秒`
+  const track = item.cooldown_kind === 'upload' ? '上传冷却' : '图片冷却'
+  const reason = cooldownReasonLabels[item.cooldown_reason] || item.cooldown_reason
+  return [track, `剩 ${remain}`, reason].filter(Boolean).join(' · ')
 }
 
 export function statusText(item: Account): string {
@@ -157,6 +187,8 @@ export function accountStatusDetailText(
   proxyText: (account: Account) => string = accountProxyText,
 ): string {
   return [
+    accountCooldownText(item),
+    item.daily_image_count > 0 ? `今日图片：${item.daily_image_count}` : '',
     item.status_reason,
     `账号组：${groupLabel(item.group_id)}`,
     `代理：${proxyText(item)}`,
@@ -169,6 +201,7 @@ export function accountDetailItems(item: Account) {
     { label: '恢复时间', value: accountRestoreText(item) },
     { label: '图片额度', value: accountQuotaText(item) },
     { label: '成功 / 失败', value: `${item.success_count || 0} / ${item.failure_count || 0}` },
+    { label: '今日图片', value: String(item.daily_image_count || 0) },
   ]
 }
 

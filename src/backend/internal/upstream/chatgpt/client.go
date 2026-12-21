@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,14 @@ type UpstreamError struct {
 	Message     string
 	RateLimited bool
 	AuthInvalid bool
+	// PrepareRejected marks a request-body rejection from the conversation
+	// prepare step (HTTP 422, or HTTP 400 "Invalid conversation body"). The
+	// request itself is invalid, so switching accounts cannot help; callers
+	// must stop instead of failing over.
+	PrepareRejected bool
+	// RetryAfterSecs is the parsed Retry-After response header in seconds
+	// (0 when absent or unparsable). It feeds dynamic cooldown scheduling.
+	RetryAfterSecs int64
 }
 
 func (e *UpstreamError) Error() string {
@@ -82,16 +91,49 @@ func parseUpstreamErrorMessage(raw []byte) string {
 }
 
 func newUpstreamError(statusCode int, rawBody []byte) *UpstreamError {
+	return newUpstreamErrorWithHeaders(statusCode, rawBody, nil)
+}
+
+// parseRetryAfterHeader parses a Retry-After header value (delta-seconds
+// or HTTP-date) into seconds from now; 0 when absent/invalid/past.
+func parseRetryAfterHeader(v string, now time.Time) int64 {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs > 0 {
+			return secs
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if secs := int64(t.Sub(now).Seconds()); secs > 0 {
+			return secs
+		}
+	}
+	return 0
+}
+
+func newUpstreamErrorWithHeaders(statusCode int, rawBody []byte, header http.Header) *UpstreamError {
 	message := parseUpstreamErrorMessage(rawBody)
 	if message == "" {
 		message = http.StatusText(statusCode)
 	}
+	retryAfter := int64(0)
+	if header != nil {
+		retryAfter = parseRetryAfterHeader(header.Get("Retry-After"), time.Now())
+	}
 	return &UpstreamError{
-		StatusCode:  statusCode,
-		Code:        fmt.Sprintf("http_%d", statusCode),
-		Message:     message,
-		RateLimited: statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden,
-		AuthInvalid: statusCode == http.StatusUnauthorized,
+		RetryAfterSecs: retryAfter,
+		StatusCode:     statusCode,
+		Code:           fmt.Sprintf("http_%d", statusCode),
+		Message:        message,
+		RateLimited:    statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden,
+		AuthInvalid:    statusCode == http.StatusUnauthorized,
+		PrepareRejected: statusCode == http.StatusUnprocessableEntity ||
+			(statusCode == http.StatusBadRequest &&
+				strings.Contains(strings.ToLower(message), "invalid conversation body")),
 	}
 }
 
@@ -457,6 +499,33 @@ func (c *Client) ManageMemory(ctx context.Context, acc database.UpstreamAccount,
 	}
 }
 
+// ClearConversations hides all of the account's official-site
+// conversations via PATCH /conversations {is_visible:false} and reports
+// the upstream status code so callers can drive the 401 refresh retry.
+func (c *Client) ClearConversations(ctx context.Context, acc database.UpstreamAccount, proxyURL string) account.UpstreamClearConversationsOutcome {
+	cfg := c.settingsSvc.Get()
+	cli := tlsclient.NewReqClient(c.newReqOpts(proxyURL, 25*time.Second))
+	headers := c.buildHeaders(acc, cfg)
+	if acc.WorkspaceID != "" {
+		headers["ChatGPT-Account-ID"] = acc.WorkspaceID
+	}
+	resp, err := cli.R().SetContext(ctx).SetHeaders(headers).
+		SetBody(map[string]any{"is_visible": false}).
+		Patch(c.baseURL + "/conversations")
+	if err != nil {
+		return account.UpstreamClearConversationsOutcome{Error: err.Error()}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := parseUpstreamErrorMessage(resp.Bytes())
+		msg := fmt.Sprintf("清空官网聊天失败 HTTP %d", resp.StatusCode)
+		if detail != "" {
+			msg += "：" + detail
+		}
+		return account.UpstreamClearConversationsOutcome{StatusCode: resp.StatusCode, Error: msg}
+	}
+	return account.UpstreamClearConversationsOutcome{StatusCode: resp.StatusCode}
+}
+
 func findM3MValue(node any) (val bool, found bool, valid bool) {
 	m, ok := node.(map[string]any)
 	if !ok {
@@ -537,7 +606,12 @@ func (c *Client) UploadImage(ctx context.Context, acc database.UpstreamAccount, 
 	if err != nil {
 		return UploadedFile{}, fmt.Errorf("request file upload slot: %w", err)
 	}
-	if resp.StatusCode >= 400 || meta.FileID == "" || meta.UploadURL == "" {
+	if resp.StatusCode >= 400 {
+		// Account-authenticated endpoint: surface the same UpstreamError
+		// classification as conversation calls so 401/429 handling is unified.
+		return UploadedFile{}, newUpstreamErrorWithHeaders(resp.StatusCode, resp.Bytes(), resp.Header)
+	}
+	if meta.FileID == "" || meta.UploadURL == "" {
 		return UploadedFile{}, fmt.Errorf("file upload init failed: HTTP %d", resp.StatusCode)
 	}
 
@@ -568,7 +642,7 @@ func (c *Client) UploadImage(ctx context.Context, acc database.UpstreamAccount, 
 		return UploadedFile{}, fmt.Errorf("finalize image upload: %w", err)
 	}
 	if finResp.StatusCode >= 400 {
-		return UploadedFile{}, fmt.Errorf("finalize image upload failed: HTTP %d", finResp.StatusCode)
+		return UploadedFile{}, newUpstreamErrorWithHeaders(finResp.StatusCode, finResp.Bytes(), finResp.Header)
 	}
 
 	return UploadedFile{
@@ -624,7 +698,7 @@ func (c *Client) GenerateCodexImage(ctx context.Context, acc database.UpstreamAc
 
 	if resp.StatusCode >= 400 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, newUpstreamError(resp.StatusCode, rawErr)
+		return nil, newUpstreamErrorWithHeaders(resp.StatusCode, rawErr, resp.Header)
 	}
 
 	var results [][]byte
@@ -888,7 +962,7 @@ func (c *Client) StreamConversation(
 
 	if resp.StatusCode >= 400 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return ConversationResult{}, newUpstreamError(resp.StatusCode, rawErr)
+		return ConversationResult{}, newUpstreamErrorWithHeaders(resp.StatusCode, rawErr, resp.Header)
 	}
 
 	var (

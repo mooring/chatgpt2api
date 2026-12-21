@@ -1,3 +1,14 @@
+// Package cache provides the in-memory completion cache and in-flight
+// request deduplication shared by the protocol layer.
+//
+// WARNING — protocol partitioning: this cache currently serves only the
+// Chat Completions protocol (/v1/chat/completions), and MakeKey does not
+// include any protocol discriminator. Before adding Responses API
+// (/v1/responses) caching here, keys MUST be partitioned by protocol
+// (e.g. a "chat:" / "responses:" key prefix or separate cache instances).
+// Chat and Responses payloads for the same model/messages are not
+// interchangeable, so an unpartitioned key would serve one protocol's
+// cached payload to the other.
 package cache
 
 import (

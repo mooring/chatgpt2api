@@ -40,6 +40,7 @@ export interface GalleryRow {
   width: number | null
   height: number | null
   genbox_push: GalleryGenBoxPushState | null
+  prompt: string
 }
 
 export type GalleryFile = Omit<GalleryRow, 'storage'> & {

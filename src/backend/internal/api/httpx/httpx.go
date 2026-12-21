@@ -14,6 +14,12 @@ type ctxKey string
 
 const identityCtxKey ctxKey = "auth_identity"
 
+// WithIdentity stores an authenticated identity in ctx (RequireIdentity
+// and tests share this seam).
+func WithIdentity(ctx context.Context, id *auth.Identity) context.Context {
+	return context.WithValue(ctx, identityCtxKey, id)
+}
+
 func IdentityFromContext(ctx context.Context) *auth.Identity {
 	if ctx == nil {
 		return nil
@@ -80,7 +86,7 @@ func RequireIdentity(authSvc *auth.Service) func(http.Handler) http.Handler {
 				WriteError(w, http.StatusTooManyRequests, "请求过于频繁，已触发密钥每分钟限流")
 				return
 			}
-			ctx := context.WithValue(r.Context(), identityCtxKey, id)
+			ctx := WithIdentity(r.Context(), id)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -99,7 +105,7 @@ func RequireAdmin(authSvc *auth.Service) func(http.Handler) http.Handler {
 				WriteError(w, http.StatusForbidden, "需要管理员权限")
 				return
 			}
-			ctx := context.WithValue(r.Context(), identityCtxKey, id)
+			ctx := WithIdentity(r.Context(), id)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

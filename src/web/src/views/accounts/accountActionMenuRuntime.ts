@@ -54,6 +54,7 @@ const accountBulkActions = new Set<AccountBulkAction>([
   'disable_memory',
   'refresh_memory',
   'clear_memory',
+  'clear_conversations',
   'enable',
   'disable',
   'delete',
@@ -154,6 +155,7 @@ export function useAccountActionMenuRuntime(options: AccountActionMenuRuntimeOpt
       { key: 'disable_memory', label: '批量关闭记忆', disabled: options.selectedCount.value === 0 },
       { key: 'refresh_memory', label: '刷新记忆状态', disabled: options.selectedCount.value === 0 },
       { key: 'clear_memory', label: '批量清空记忆', danger: true, disabled: options.selectedCount.value === 0 },
+      { key: 'clear_conversations', label: '批量清空官网聊天', danger: true, disabled: options.selectedCount.value === 0 },
     ],
     bindAccountGroupBatchItems.value,
     [

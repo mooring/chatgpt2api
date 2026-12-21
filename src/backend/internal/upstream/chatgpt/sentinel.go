@@ -243,7 +243,7 @@ func (c *Client) getChatRequirements(ctx context.Context, cli *req.Client, acc d
 		return chatRequirements{}, fmt.Errorf("chat requirements prepare failed: %w", err)
 	}
 	if prepareResp.StatusCode >= 400 {
-		return chatRequirements{}, newUpstreamError(prepareResp.StatusCode, prepareResp.Bytes())
+		return chatRequirements{}, newUpstreamErrorWithHeaders(prepareResp.StatusCode, prepareResp.Bytes(), prepareResp.Header)
 	}
 	var prepare struct {
 		PrepareToken string `json:"prepare_token"`
@@ -289,7 +289,7 @@ func (c *Client) getChatRequirements(ctx context.Context, cli *req.Client, acc d
 		return chatRequirements{}, fmt.Errorf("chat requirements finalize failed: %w", err)
 	}
 	if finalizeResp.StatusCode >= 400 {
-		return chatRequirements{}, newUpstreamError(finalizeResp.StatusCode, finalizeResp.Bytes())
+		return chatRequirements{}, newUpstreamErrorWithHeaders(finalizeResp.StatusCode, finalizeResp.Bytes(), finalizeResp.Header)
 	}
 	var finalize struct {
 		Token   string `json:"token"`

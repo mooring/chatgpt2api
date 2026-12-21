@@ -47,7 +47,7 @@ func mountImageTaskRoutes(r chi.Router, d Dependencies) {
 				httpx.WriteError(w, http.StatusBadRequest, "无效生图任务请求")
 				return
 			}
-			row, err := d.ImageTask.Submit(imagetask.GenerateRequest{
+			genReq := imagetask.GenerateRequest{
 				ClientTaskID:    body.ClientTaskID,
 				OwnerID:         id.ID,
 				Mode:            "generate",
@@ -59,7 +59,9 @@ func mountImageTaskRoutes(r chi.Router, d Dependencies) {
 				OutputFormat:    body.OutputFormat,
 				FrameCount:      body.FrameCount,
 				FrameDurationMs: body.FrameDurationMs,
-			})
+			}
+			applyIdentityAccess(&genReq, id)
+			row, err := d.ImageTask.Submit(genReq)
 			if err != nil {
 				writeImageTaskErr(w, err)
 				return
@@ -70,12 +72,13 @@ func mountImageTaskRoutes(r chi.Router, d Dependencies) {
 		r.Post("/api/image-tasks/edits", func(w http.ResponseWriter, r *http.Request) {
 			id := httpx.IdentityFromContext(r.Context())
 			pCfg := d.Settings.Get().ProxyRuntime
-			req, err := parseImageEditInput(r, pCfg.ResourceProxyURL, pCfg.SkipSSLVerify)
+			req, err := parseImageEditInput(r, d.imageSourceDeps(id), pCfg.ResourceProxyURL, pCfg.SkipSSLVerify)
 			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			req.OwnerID = id.ID
+			applyIdentityAccess(&req, id)
 			req.Mode = "edit"
 			row, err := d.ImageTask.Submit(req)
 			if err != nil {

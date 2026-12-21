@@ -28,7 +28,8 @@ export type StudioSearchReply = {
 
 export type StudioImageTaskInput = {
   prompt: string
-  files: File[]
+  /** Reference sources: /api/uploads/ URLs (or legacy data/gallery URLs). */
+  referenceUrls: string[]
   imageForm: StudioImageForm
 }
 
@@ -107,10 +108,10 @@ export async function createStudioImageTask(input: StudioImageTaskInput): Promis
     ? input.imageForm.frameDurationMs
     : undefined
 
-  return input.files.length
+  return input.referenceUrls.length
     ? imageTasksApi.createEdit({
       prompt: input.prompt,
-      files: input.files,
+      imageUrls: input.referenceUrls,
       model,
       n,
       size,
@@ -138,8 +139,9 @@ function buildStudioChatContextContent(message: StudioMessage): OpenAIV1ChatMess
   const parts: OpenAIV1ChatContentPart[] = []
   if (text.trim()) parts.push({ type: 'text', text })
   for (const image of message.referenceImages || []) {
-    if (!image.dataUrl) continue
-    parts.push({ type: 'image_url', image_url: { url: image.dataUrl } })
+    const source = image.url || image.dataUrl
+    if (!source) continue
+    parts.push({ type: 'image_url', image_url: { url: source } })
   }
   return parts.length ? parts : text
 }
@@ -154,5 +156,5 @@ function buildStudioChatContextText(message: StudioMessage) {
 function hasChatVisionReferences(message: StudioMessage) {
   return message.role === 'user'
     && message.mode === 'chat'
-    && Boolean(message.referenceImages?.some((image) => image.dataUrl))
+    && Boolean(message.referenceImages?.some((image) => image.url || image.dataUrl))
 }

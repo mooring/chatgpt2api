@@ -9,11 +9,14 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"chatgpt2api/internal/domain/auth"
 	"chatgpt2api/internal/domain/imagetask"
+	"chatgpt2api/internal/domain/upload"
 	"chatgpt2api/internal/upstream/tlsclient"
 )
 
@@ -23,15 +26,54 @@ const (
 	maxTotalImageBytes  = 100 << 20 // 100MB
 )
 
-func parseImageEditInput(r *http.Request, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.HasPrefix(ct, "multipart/form-data") {
-		return parseMultipartImageRequest(r, resourceProxyURL, skipSSLVerify)
-	}
-	return parseJSONImageRequest(r, resourceProxyURL, skipSSLVerify)
+// localImageReader is the gallery storage seam used to resolve reference
+// images that already live in local storage (imagestorage.Service).
+type localImageReader interface {
+	ReadImage(ctx context.Context, rel string) ([]byte, string, string, error)
 }
 
-func parseMultipartImageRequest(r *http.Request, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
+// uploadReader is the reference-upload seam (upload.Service): owner-scoped
+// reads of /api/uploads/<name> sources.
+type uploadReader interface {
+	Read(ownerID string, isAdmin bool, name string) ([]byte, string, error)
+}
+
+// imageSourceDeps carries the local lookups used by
+// resolveImageSourceString: the gallery reader, the upload reader scoped to
+// the caller's identity, plus the configured public BaseURL whose host/path
+// prefix identifies local /images/ and /api/uploads/ URLs.
+type imageSourceDeps struct {
+	local   localImageReader
+	uploads uploadReader
+	ownerID string
+	isAdmin bool
+	baseURL string
+}
+
+func (d Dependencies) imageSourceDeps(id *auth.Identity) imageSourceDeps {
+	deps := imageSourceDeps{baseURL: d.Settings.Get().BaseURL}
+	if d.ImageStorage != nil {
+		deps.local = d.ImageStorage
+	}
+	if d.Upload != nil {
+		deps.uploads = d.Upload
+	}
+	if id != nil {
+		deps.ownerID = id.ID
+		deps.isAdmin = id.IsAdmin()
+	}
+	return deps
+}
+
+func parseImageEditInput(r *http.Request, deps imageSourceDeps, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		return parseMultipartImageRequest(r, deps, resourceProxyURL, skipSSLVerify)
+	}
+	return parseJSONImageRequest(r, deps, resourceProxyURL, skipSSLVerify)
+}
+
+func parseMultipartImageRequest(r *http.Request, deps imageSourceDeps, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
 	if err := r.ParseMultipartForm(maxTotalImageBytes); err != nil {
 		return imagetask.GenerateRequest{}, fmt.Errorf("解析 multipart 表单失败: %w", err)
 	}
@@ -55,7 +97,7 @@ func parseMultipartImageRequest(r *http.Request, resourceProxyURL string, skipSS
 	}
 
 	var totalBytes int64
-	appendImg := func(data []byte) error {
+	appendImg := func(data []byte, ref string) error {
 		if len(data) == 0 {
 			return nil
 		}
@@ -70,6 +112,7 @@ func parseMultipartImageRequest(r *http.Request, resourceProxyURL string, skipSS
 		}
 		totalBytes += int64(len(data))
 		req.ReferenceImgs = append(req.ReferenceImgs, data)
+		req.ReferenceImgRefs = append(req.ReferenceImgRefs, ref)
 		return nil
 	}
 
@@ -80,27 +123,27 @@ func parseMultipartImageRequest(r *http.Request, resourceProxyURL string, skipSS
 				if err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
-				if err := appendImg(data); err != nil {
+				if err := appendImg(data, ""); err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
 			}
 			for _, val := range r.MultipartForm.Value[field] {
-				data, err := resolveImageSourceString(r.Context(), val, resourceProxyURL, skipSSLVerify)
+				data, ref, err := resolveImageSourceStringRef(r.Context(), val, deps, resourceProxyURL, skipSSLVerify)
 				if err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
-				if err := appendImg(data); err != nil {
+				if err := appendImg(data, ref); err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
 			}
 		}
 		for _, field := range []string{"image_url", "image_url[]"} {
 			for _, val := range r.MultipartForm.Value[field] {
-				data, err := resolveImageSourceString(r.Context(), val, resourceProxyURL, skipSSLVerify)
+				data, ref, err := resolveImageSourceStringRef(r.Context(), val, deps, resourceProxyURL, skipSSLVerify)
 				if err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
-				if err := appendImg(data); err != nil {
+				if err := appendImg(data, ref); err != nil {
 					return imagetask.GenerateRequest{}, err
 				}
 			}
@@ -109,7 +152,7 @@ func parseMultipartImageRequest(r *http.Request, resourceProxyURL string, skipSS
 	return req, nil
 }
 
-func parseJSONImageRequest(r *http.Request, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
+func parseJSONImageRequest(r *http.Request, deps imageSourceDeps, resourceProxyURL string, skipSSLVerify bool) (imagetask.GenerateRequest, error) {
 	var raw map[string]any
 	limited := io.LimitReader(r.Body, maxTotalImageBytes)
 	if err := json.NewDecoder(limited).Decode(&raw); err != nil {
@@ -149,7 +192,7 @@ func parseJSONImageRequest(r *http.Request, resourceProxyURL string, skipSSLVeri
 		if len(req.ReferenceImgs) >= maxImageInputs {
 			return imagetask.GenerateRequest{}, fmt.Errorf("参考图数量超过上限 (%d)", maxImageInputs)
 		}
-		data, err := resolveImageSourceString(r.Context(), src, resourceProxyURL, skipSSLVerify)
+		data, ref, err := resolveImageSourceStringRef(r.Context(), src, deps, resourceProxyURL, skipSSLVerify)
 		if err != nil {
 			return imagetask.GenerateRequest{}, err
 		}
@@ -161,6 +204,7 @@ func parseJSONImageRequest(r *http.Request, resourceProxyURL string, skipSSLVeri
 		}
 		totalBytes += int64(len(data))
 		req.ReferenceImgs = append(req.ReferenceImgs, data)
+		req.ReferenceImgRefs = append(req.ReferenceImgRefs, ref)
 	}
 	return req, nil
 }
@@ -210,17 +254,104 @@ func extractImageSourceStrings(v any) ([]string, error) {
 	return nil, nil
 }
 
-func resolveImageSourceString(ctx context.Context, raw, resourceProxyURL string, skipSSLVerify bool) ([]byte, error) {
+// localGalleryRelPath reports whether raw references an image already in
+// local gallery storage: "/images/<rel>", the same under the configured
+// BaseURL path prefix, or an absolute URL on the BaseURL host. A URL on any
+// other host is never treated as local, even if its path contains /images/.
+func localGalleryRelPath(raw, baseURL string) (string, bool) {
+	return localPrefixedPath(raw, baseURL, "/images/")
+}
+
+// localUploadName reports whether raw references a reference upload:
+// "/api/uploads/<name>", the same under the BaseURL path prefix, or an
+// absolute URL on the BaseURL host. claimed is true when the path sits
+// under the uploads prefix at all (even with an invalid/traversal name),
+// so callers error instead of falling back to base64/external handling.
+func localUploadName(raw, baseURL string) (name string, claimed bool) {
+	rest, ok := localPrefixedPath(raw, baseURL, upload.URLPrefix)
+	if !ok {
+		return "", false
+	}
+	if !upload.ValidName(rest) {
+		return "", true
+	}
+	return rest, true
+}
+
+func localPrefixedPath(raw, baseURL, segment string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	if u.Scheme != "" && !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", false
+	}
+	var base *url.URL
+	if strings.TrimSpace(baseURL) != "" {
+		base, _ = url.Parse(strings.TrimSpace(baseURL))
+	}
+	if u.Host != "" && (base == nil || !strings.EqualFold(u.Host, base.Host)) {
+		return "", false
+	}
+	prefixes := []string{segment}
+	if base != nil {
+		if prefix := strings.TrimRight(base.Path, "/"); prefix != "" {
+			prefixes = []string{prefix + segment, segment}
+		}
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(u.Path, prefix) {
+			if rel := strings.TrimPrefix(u.Path, prefix); rel != "" {
+				return rel, true
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveImageSourceString(ctx context.Context, raw string, deps imageSourceDeps, resourceProxyURL string, skipSSLVerify bool) ([]byte, error) {
+	data, _, err := resolveImageSourceStringRef(ctx, raw, deps, resourceProxyURL, skipSSLVerify)
+	return data, err
+}
+
+// resolveImageSourceStringRef additionally returns the upload URL ref when
+// the source was a local /api/uploads/<name> reference, so image tasks can
+// persist the ref instead of base64 bytes. dataUrl, external URL and
+// gallery sources return an empty ref and keep their existing behavior.
+func resolveImageSourceStringRef(ctx context.Context, raw string, deps imageSourceDeps, resourceProxyURL string, skipSSLVerify bool) ([]byte, string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil, nil
+		return nil, "", nil
+	}
+	if name, claimed := localUploadName(s, deps.baseURL); claimed {
+		if name == "" {
+			return nil, "", errors.New("无效的参考图上传地址")
+		}
+		if deps.uploads == nil {
+			return nil, "", errors.New("上传存储不可用，无法读取参考图")
+		}
+		data, _, err := deps.uploads.Read(deps.ownerID, deps.isAdmin, name)
+		if err != nil {
+			return nil, "", fmt.Errorf("读取上传参考图失败: %w", err)
+		}
+		return data, upload.URLForName(name), nil
+	}
+	if rel, ok := localGalleryRelPath(s, deps.baseURL); ok {
+		if deps.local == nil {
+			return nil, "", errors.New("本地图片存储不可用，无法读取参考图")
+		}
+		data, _, _, err := deps.local.ReadImage(ctx, rel)
+		if err != nil {
+			return nil, "", fmt.Errorf("读取本地参考图失败: %w", err)
+		}
+		return data, "", nil
 	}
 	if strings.HasPrefix(strings.ToLower(s), "http://") || strings.HasPrefix(strings.ToLower(s), "https://") {
 		data, _, err := tlsclient.FetchBounded(ctx, s, maxSingleImageBytes, 30*time.Second, strings.TrimSpace(resourceProxyURL), skipSSLVerify)
 		if err != nil {
-			return nil, fmt.Errorf("下载参考图失败: %w", err)
+			return nil, "", fmt.Errorf("下载参考图失败: %w", err)
 		}
-		return data, nil
+		return data, "", nil
 	}
 	if strings.HasPrefix(strings.ToLower(s), "data:") {
 		if idx := strings.IndexByte(s, ','); idx >= 0 {
@@ -231,10 +362,74 @@ func resolveImageSourceString(ctx context.Context, raw, resourceProxyURL string,
 	if err != nil {
 		decoded, err = base64.RawStdEncoding.DecodeString(s)
 		if err != nil {
-			return nil, errors.New("无法解码 Base64 图片输入")
+			return nil, "", errors.New("无法解码 Base64 图片输入")
 		}
 	}
-	return decoded, nil
+	return decoded, "", nil
+}
+
+// expandUploadSourceString rewrites a local /api/uploads/<name> source to a
+// data URL by reading the caller's upload; other strings pass through.
+// Chat/responses/messages/editable-file entry points accept the same upload
+// URLs as image generation, but their downstream contracts carry data URLs.
+func expandUploadSourceString(raw string, deps imageSourceDeps) (string, error) {
+	name, claimed := localUploadName(raw, deps.baseURL)
+	if !claimed {
+		return raw, nil
+	}
+	if name == "" {
+		return "", errors.New("无效的参考图上传地址")
+	}
+	if deps.uploads == nil {
+		return "", errors.New("上传存储不可用，无法读取参考图")
+	}
+	data, contentType, err := deps.uploads.Read(deps.ownerID, deps.isAdmin, name)
+	if err != nil {
+		return "", fmt.Errorf("读取上传参考图失败: %w", err)
+	}
+	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// expandUploadSourcesInValue recursively rewrites upload URL strings inside
+// decoded JSON request bodies (maps/slices) in place.
+func expandUploadSourcesInValue(value any, deps imageSourceDeps) error {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			if str, ok := item.(string); ok {
+				expanded, err := expandUploadSourceString(str, deps)
+				if err != nil {
+					return err
+				}
+				v[key] = expanded
+				continue
+			}
+			if err := expandUploadSourcesInValue(item, deps); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if str, ok := item.(string); ok {
+				expanded, err := expandUploadSourceString(str, deps)
+				if err != nil {
+					return err
+				}
+				v[i] = expanded
+				continue
+			}
+			if err := expandUploadSourcesInValue(item, deps); err != nil {
+				return err
+			}
+		}
+	case []map[string]any:
+		for _, item := range v {
+			if err := expandUploadSourcesInValue(item, deps); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func strVal(v any) string {

@@ -17,7 +17,7 @@ import type { useStudioComposerRuntime } from './studioComposerRuntime'
 import type { useStudioFileTaskRuntime } from './studioFileTaskRuntime'
 import type { useStudioImageTaskRuntime } from './studioImageTaskRuntime'
 import type { useStudioMessageRuntime } from './studioMessageRuntime'
-import type { useStudioReferenceRuntime } from './studioReferenceRuntime'
+import { studioReferenceSource, type useStudioReferenceRuntime } from './studioReferenceRuntime'
 
 export type StudioSendRuntimeHooks = {
   activeConversationId: Ref<string>
@@ -44,7 +44,7 @@ export type StudioSendRuntimeInput = {
 
 export type StudioImageEditRequest = {
   prompt: string
-  files: File[]
+  referenceUrls: string[]
   userContent?: string
   referenceImages?: StudioReferenceImage[]
   assistantContent?: string
@@ -80,7 +80,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     if (!validateFileRequest(mode)) return
     const conversation = hooks.ensureConversation(content)
     const withReferences = mode === 'image' || mode === 'chat' || mode === 'file'
-    const files = referenceRuntime.selectedFiles()
+    const referenceUrls = referenceRuntime.referenceUrls()
     const attachments = referenceRuntime.attachmentNames()
     const referenceImages = withReferences ? referenceRuntime.messageReferenceImages() : []
     const clearReferencesImmediately = mode === 'chat' && referenceImages.length > 0
@@ -100,7 +100,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       mode,
       conversation,
       prompt: content,
-      files,
+      referenceUrls,
       requestErrorFallback: studioModeRequestErrorFallback(mode),
       clearReferencesOnSuccess: withReferences && !clearReferencesImmediately,
     })
@@ -117,7 +117,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     const mode = composerRuntime.composeMode.value
     if (!validateFileRequest(mode)) return
     const withReferences = mode === 'image' || mode === 'chat' || mode === 'file'
-    const files = referenceRuntime.selectedFiles()
+    const referenceUrls = referenceRuntime.referenceUrls()
     const attachments = referenceRuntime.attachmentNames()
     const referenceImages = withReferences ? referenceRuntime.messageReferenceImages() : []
     const clearReferencesImmediately = mode === 'chat' && referenceImages.length > 0
@@ -143,7 +143,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       mode,
       conversation,
       prompt: content,
-      files,
+      referenceUrls,
       requestErrorFallback: studioModeRequestErrorFallback(mode),
       clearReferencesOnSuccess: withReferences && !clearReferencesImmediately,
     })
@@ -164,7 +164,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       mode: 'image',
       content: userContent,
       status: 'done',
-      attachments: request.files.length ? request.files.map((file) => file.name).filter(Boolean) : undefined,
+      attachments: request.referenceImages?.length ? request.referenceImages.map((reference) => reference.name).filter(Boolean) : undefined,
       referenceImages: buildMessageReferenceImages(request.referenceImages || []),
     })
 
@@ -172,7 +172,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       mode: 'image',
       conversation,
       prompt,
-      files: request.files,
+      referenceUrls: request.referenceUrls,
       requestErrorFallback: '图片编辑任务提交失败',
       assistantContent: request.assistantContent,
       inpaintSource: request.inpaintSource,
@@ -236,7 +236,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       mode: previousUserMessage.mode,
       conversation: target.conversation,
       prompt: previousUserMessage.content,
-      files: [],
+      referenceUrls: [],
       requestErrorFallback: studioModeRetryErrorFallback(previousUserMessage.mode),
       fileKind: previousUserMessage.fileKind,
     })
@@ -246,7 +246,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     mode: StudioComposeMode
     conversation: StudioConversation
     prompt: string
-    files: File[]
+    referenceUrls: string[]
     requestErrorFallback: string
     clearReferencesOnSuccess?: boolean
     assistantContent?: string
@@ -256,7 +256,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
   }) {
     composerRuntime.setSending(true)
     try {
-      const success = await sendByMode(input.conversation, input.mode, input.prompt, input.files, {
+      const success = await sendByMode(input.conversation, input.mode, input.prompt, input.referenceUrls, {
         assistantContent: input.assistantContent,
         inpaintSource: input.inpaintSource,
         imageCount: input.imageCount,
@@ -287,7 +287,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     conversation: StudioConversation,
     mode: StudioComposeMode,
     prompt: string,
-    files: File[],
+    referenceUrls: string[],
     imageOptions: {
       assistantContent?: string
       inpaintSource?: StudioImageCompareSource
@@ -303,7 +303,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     } else if (mode === 'file') {
       return sendFileMessage(conversation, prompt, imageOptions.fileKind || composerRuntime.fileKind.value)
     } else {
-      return sendImageMessage(conversation, prompt, files, imageOptions)
+      return sendImageMessage(conversation, prompt, referenceUrls, imageOptions)
     }
   }
 
@@ -357,7 +357,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
   async function sendImageMessage(
     conversation: StudioConversation,
     prompt: string,
-    files: File[],
+    referenceUrls: string[],
     options: {
       assistantContent?: string
       inpaintSource?: StudioImageCompareSource
@@ -368,7 +368,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     const assistantMessage = messageRuntime.addMessage(conversation, {
       role: 'assistant',
       mode: 'image',
-      content: options.assistantContent || (files.length ? '图像编辑任务已提交' : '图片任务已提交'),
+      content: options.assistantContent || (referenceUrls.length ? '图像编辑任务已提交' : '图片任务已提交'),
       status: 'queued',
       model: imageForm.model,
       imageSize: imageForm.size,
@@ -379,7 +379,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
     try {
       const task = await createStudioImageTask({
         prompt,
-        files,
+        referenceUrls,
         imageForm: {
           ...imageForm,
           n: imageCount,
@@ -422,7 +422,7 @@ export function useStudioSendRuntime(input: StudioSendRuntimeInput) {
       const task = await editableFileTasksApi.create({
         kind,
         prompt,
-        base64Images: referenceRuntime.references.value.map((reference) => reference.dataUrl).filter(Boolean),
+        base64Images: referenceRuntime.references.value.map(studioReferenceSource).filter(Boolean),
       })
       assistantMessage.fileTaskId = task.id
       assistantMessage.status = task.status === 'success' ? 'done' : task.status === 'error' ? 'error' : task.status

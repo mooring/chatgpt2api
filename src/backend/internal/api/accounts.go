@@ -29,14 +29,25 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+			availablePlans, err := d.Account.AvailablePlans()
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"items":            items,
+				"available_plans":  availablePlans,
+				"available_routes": auth.AvailableRoutes,
+			})
 		})
 		r.Post("/api/auth/users", func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
-				Name string `json:"name"`
+				Name          string   `json:"name"`
+				AllowedPlans  []string `json:"allowed_plans"`
+				AllowedRoutes []string `json:"allowed_routes"`
 			}
 			_ = httpx.DecodeJSON(r, &body, 1<<20)
-			item, rawKey, err := d.Auth.CreateUserKey(body.Name)
+			item, rawKey, err := d.Auth.CreateUserKeyWithAccess(body.Name, body.AllowedPlans, body.AllowedRoutes)
 			if err != nil {
 				status := http.StatusInternalServerError
 				if errors.Is(err, auth.ErrDuplicateName) || errors.Is(err, auth.ErrInvalidRequest) {
@@ -50,15 +61,17 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 		r.Post("/api/auth/users/{key_id}", func(w http.ResponseWriter, r *http.Request) {
 			keyID := chi.URLParam(r, "key_id")
 			var body struct {
-				Name    *string `json:"name"`
-				Enabled *bool   `json:"enabled"`
-				Key     *string `json:"key"`
+				Name          *string   `json:"name"`
+				Enabled       *bool     `json:"enabled"`
+				Key           *string   `json:"key"`
+				AllowedPlans  *[]string `json:"allowed_plans"`
+				AllowedRoutes *[]string `json:"allowed_routes"`
 			}
 			if err := httpx.DecodeJSON(r, &body, 1<<20); err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, "无效的 JSON 请求体")
 				return
 			}
-			item, err := d.Auth.UpdateUserKey(keyID, body.Name, body.Enabled, body.Key)
+			item, err := d.Auth.UpdateUserKeyWithAccess(keyID, body.Name, body.Enabled, body.Key, body.AllowedPlans, body.AllowedRoutes)
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, auth.ErrNotFound) {
@@ -464,6 +477,45 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 		})
 
+		r.Post("/api/accounts/cooldown/clear", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				AccountIDs   []string                `json:"account_ids"`
+				AccessTokens []string                `json:"access_tokens"`
+				Selection    *account.SelectionScope `json:"selection"`
+				Kind         string                  `json:"kind"` // "" | "all" | "image" | "upload"
+			}
+			if err := httpx.DecodeJSON(r, &body, 4<<20); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "无效请求")
+				return
+			}
+			targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, false)
+			if len(targets) == 0 && len(errs) == 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "未选择任何账号")
+				return
+			}
+			ids := make([]string, 0, len(targets))
+			for _, t := range targets {
+				ids = append(ids, strconv.FormatUint(t.ID, 10))
+			}
+			cleared, err := d.Account.ClearCooldown(ids, body.Kind)
+			if err != nil {
+				status := http.StatusInternalServerError
+				if errors.Is(err, account.ErrValidation) {
+					status = http.StatusBadRequest
+				} else if errors.Is(err, account.ErrNotFound) {
+					status = http.StatusNotFound
+				}
+				httpx.WriteError(w, status, err.Error())
+				return
+			}
+			if errs == nil {
+				errs = []account.MutationError{}
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"cleared_ids": cleared, "kind": body.Kind, "errors": errs,
+			})
+		})
+
 		r.Post("/api/accounts/memory", func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				Action       string                  `json:"action"`
@@ -490,6 +542,28 @@ func mountAccountRoutes(r chi.Router, d Dependencies) {
 				errs = []account.MutationError{}
 			}
 			pid, ids := d.Account.ManageMemoryAsync(targets, body.Action, errs...)
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
+		})
+
+		r.Post("/api/accounts/conversations/clear", func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				AccountIDs   []string                `json:"account_ids"`
+				AccessTokens []string                `json:"access_tokens"`
+				Selection    *account.SelectionScope `json:"selection"`
+			}
+			if err := httpx.DecodeJSON(r, &body, 4<<20); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "无效请求")
+				return
+			}
+			targets, errs := d.Account.ResolveSelection(body.Selection, body.AccountIDs, body.AccessTokens, false)
+			if len(targets) == 0 && len(errs) == 0 {
+				httpx.WriteError(w, http.StatusBadRequest, "未选择任何账号")
+				return
+			}
+			if errs == nil {
+				errs = []account.MutationError{}
+			}
+			pid, ids := d.Account.ClearConversationsAsync(targets, errs...)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"progress_id": pid, "target_ids": ids, "errors": errs})
 		})
 

@@ -66,6 +66,10 @@
           <p class="mt-1 text-xs text-muted-foreground">
             创建 {{ formatDateTime(item.created_at) }} · 最近使用 {{ formatDateTime(item.last_used_at) }}
           </p>
+          <p class="mt-1 text-xs text-muted-foreground">
+            套餐 {{ item.allowed_plans?.length ? item.allowed_plans.join(' / ') : '不限' }}
+            · 线路 {{ item.allowed_routes?.length ? item.allowed_routes.join(' / ') : '不限' }}
+          </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <Button

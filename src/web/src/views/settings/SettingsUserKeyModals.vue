@@ -17,6 +17,26 @@
       <FormField label="名称">
         <Input v-model.trim="form.name" block placeholder="例如：运营画图账号" />
       </FormField>
+      <FormField label="允许套餐（不选 = 不限制）">
+        <div class="flex flex-wrap gap-x-4 gap-y-2">
+          <Checkbox
+            v-for="plan in planOptions"
+            :key="plan"
+            :model-value="form.allowedPlans.includes(plan)"
+            @update:model-value="togglePlan(plan, Boolean($event))"
+          >{{ plan }}</Checkbox>
+        </div>
+      </FormField>
+      <FormField label="允许线路（不选 = 不限制）">
+        <div class="flex flex-wrap gap-x-4 gap-y-2">
+          <Checkbox
+            v-for="route in routeOptions"
+            :key="route.value"
+            :model-value="form.allowedRoutes.includes(route.value)"
+            @update:model-value="toggleRoute(route.value, Boolean($event))"
+          >{{ route.label }}</Checkbox>
+        </div>
+      </FormField>
     </ModalBody>
     <ModalFooter :bordered="false">
       <Button size="sm" variant="outline" :disabled="busy === 'create'" @click="$emit('close')">取消</Button>
@@ -47,6 +67,26 @@
       <FormField label="新的专用密钥（可选）">
         <Input v-model.trim="form.key" block root-class="font-mono" placeholder="留空则不修改当前密钥" />
       </FormField>
+      <FormField label="允许套餐（不选 = 不限制）">
+        <div class="flex flex-wrap gap-x-4 gap-y-2">
+          <Checkbox
+            v-for="plan in planOptions"
+            :key="plan"
+            :model-value="form.allowedPlans.includes(plan)"
+            @update:model-value="togglePlan(plan, Boolean($event))"
+          >{{ plan }}</Checkbox>
+        </div>
+      </FormField>
+      <FormField label="允许线路（不选 = 不限制）">
+        <div class="flex flex-wrap gap-x-4 gap-y-2">
+          <Checkbox
+            v-for="route in routeOptions"
+            :key="route.value"
+            :model-value="form.allowedRoutes.includes(route.value)"
+            @update:model-value="toggleRoute(route.value, Boolean($event))"
+          >{{ route.label }}</Checkbox>
+        </div>
+      </FormField>
     </ModalBody>
     <ModalFooter :bordered="false">
       <Button size="sm" variant="outline" :disabled="isEditBusy" @click="$emit('close')">取消</Button>
@@ -59,7 +99,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Button, FormField, Input } from 'nanocat-ui'
+import { Button, Checkbox, FormField, Input } from 'nanocat-ui'
 import type { UserKey } from '@/api/userKeys'
 import ModalBody from '@/components/ai/ModalBody.vue'
 import ModalFooter from '@/components/ai/ModalFooter.vue'
@@ -72,6 +112,8 @@ const props = defineProps<{
   form: UserKeyForm
   editingUserKey: UserKey | null
   busy: string
+  availablePlans: string[]
+  availableRoutes: string[]
 }>()
 
 defineEmits<{
@@ -81,4 +123,29 @@ defineEmits<{
 }>()
 
 const isEditBusy = computed(() => Boolean(props.editingUserKey && props.busy === props.editingUserKey.id))
+
+// Stored plans stay selectable even before the dynamic list loads.
+const planOptions = computed(() => Array.from(new Set([
+  ...props.availablePlans,
+  ...props.form.allowedPlans,
+])))
+const routeOptions = computed(() => Array.from(new Set([
+  ...props.availableRoutes,
+  ...props.form.allowedRoutes,
+])).map((value) => ({
+  value,
+  label: value === 'web' ? 'Web 线路' : value === 'codex' ? 'Codex 线路' : value,
+})))
+
+function togglePlan(plan: string, checked: boolean) {
+  props.form.allowedPlans = checked
+    ? Array.from(new Set([...props.form.allowedPlans, plan]))
+    : props.form.allowedPlans.filter((value) => value !== plan)
+}
+
+function toggleRoute(route: string, checked: boolean) {
+  props.form.allowedRoutes = checked
+    ? Array.from(new Set([...props.form.allowedRoutes, route]))
+    : props.form.allowedRoutes.filter((value) => value !== route)
+}
 </script>

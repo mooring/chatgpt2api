@@ -40,6 +40,7 @@
               :image-poll-interval-field="imagePollIntervalField"
               :image-account-concurrency-field="imageAccountConcurrencyField"
               :image-max-n-field="imageMaxNField"
+              :image-account-daily-limit-field="imageAccountDailyLimitField"
               :account-processing-concurrency-field="accountProcessingConcurrencyField"
             />
 
@@ -183,6 +184,8 @@
       :form="userKeyForm"
       :editing-user-key="editingUserKey"
       :busy="userKeyBusy"
+      :available-plans="availablePlans"
+      :available-routes="availableRoutes"
       @close="closeUserKeyModal"
       @create="createUserKey"
       @update="updateUserKey"
@@ -461,6 +464,8 @@ const userKeysRuntime = useSettingsUserKeysRuntime({
   requestKey: USER_KEYS_REQUEST_KEY,
 })
 const userKeys = userKeysRuntime.userKeys
+const availablePlans = userKeysRuntime.availablePlans
+const availableRoutes = userKeysRuntime.availableRoutes
 const userKeysLoaded = userKeysRuntime.userKeysLoaded
 const userKeysLoading = userKeysRuntime.userKeysLoading
 const userKeyBusy = userKeysRuntime.userKeyBusy
@@ -580,6 +585,14 @@ const imageMaxNField = useNumberSettingField(
   },
   { integer: true, metadata: () => fieldMetadata('image_max_n') },
 )
+const imageAccountDailyLimitField = useNumberSettingField(
+  () => localSettings.value?.image_account_daily_limit,
+  (value) => {
+    if (!localSettings.value) return
+    localSettings.value.image_account_daily_limit = value
+  },
+  { integer: true, metadata: () => fieldMetadata('image_account_daily_limit') },
+)
 const accountProcessingConcurrencyField = useNumberSettingField(
   () => localSettings.value?.account_processing_concurrency,
   (value) => {
@@ -642,6 +655,7 @@ const numberSettingFields = [
   imagePollIntervalField,
   imageAccountConcurrencyField,
   imageMaxNField,
+  imageAccountDailyLimitField,
   accountProcessingConcurrencyField,
   imageMaxAccountAttemptsField,
   imageSettleSecondsField,

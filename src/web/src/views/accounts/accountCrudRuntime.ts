@@ -309,6 +309,26 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
     }
   }
 
+  async function clearCooldown(item: Account) {
+    if (!beginAccountOperation(item.id)) return
+    const label = accountLabel(item)
+    try {
+      const confirmed = await confirmDialog.ask({
+        title: '解除冷却',
+        message: `即将解除账号 ${label} 的图片/上传冷却，解除后该账号会立即参与分配，是否继续？`,
+        confirmText: '解除冷却',
+        cancelText: '取消',
+      })
+      if (!confirmed) return
+      await accountsApi.clearCooldown([item.id], 'all')
+      await options.loadData({ silentErrorToast: true })
+    } catch (error) {
+      options.setError('解除冷却失败', error)
+    } finally {
+      endAccountOperation(item.id)
+    }
+  }
+
   return {
     saving,
     showModal,
@@ -326,5 +346,6 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
     toggleEnabled,
     syncAccount,
     refreshAccessToken,
+    clearCooldown,
   }
 }

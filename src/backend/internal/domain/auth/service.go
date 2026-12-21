@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -53,7 +54,95 @@ type Identity struct {
 	Role            string // "admin" | "user"
 	Capabilities    Capabilities
 	AllowedGroupIDs []string
-	RateLimitRPM    int
+	// AllowedPlans / AllowedRoutes restrict image account selection by
+	// plan type / source route ("web"|"codex"). Empty means unrestricted
+	// (admin and legacy keys); see NormalizePlans / NormalizeRoutes.
+	AllowedPlans  []string
+	AllowedRoutes []string
+	RateLimitRPM  int
+}
+
+// BuiltinPlans are always offered in the key-management plan picker, even
+// when no pooled account currently has that plan type.
+var BuiltinPlans = []string{"free", "plus", "team", "pro", "self_serve_business_prolite"}
+
+// AvailableRoutes are the account source routes a key may be restricted to.
+var AvailableRoutes = []string{"web", "codex"}
+
+var planNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// NormalizePlans trims, lowercases and dedupes plan names. Plan types are
+// dynamic (the pool may carry values beyond BuiltinPlans), so validation is
+// by shape, not by whitelist. Empty result means unrestricted.
+func NormalizePlans(plans []string) ([]string, error) {
+	out := []string{}
+	seen := map[string]struct{}{}
+	for _, raw := range plans {
+		plan := strings.ToLower(strings.TrimSpace(raw))
+		if plan == "" {
+			continue
+		}
+		if !planNameRe.MatchString(plan) {
+			return nil, fmt.Errorf("%w: invalid plan %q", ErrInvalidRequest, raw)
+		}
+		if _, ok := seen[plan]; ok {
+			continue
+		}
+		seen[plan] = struct{}{}
+		out = append(out, plan)
+	}
+	if len(out) > 64 {
+		return nil, fmt.Errorf("%w: too many plans", ErrInvalidRequest)
+	}
+	return out, nil
+}
+
+// NormalizeRoutes trims, lowercases and dedupes routes; only "web" and
+// "codex" are valid. Empty result means unrestricted.
+func NormalizeRoutes(routes []string) ([]string, error) {
+	out := []string{}
+	seen := map[string]struct{}{}
+	for _, raw := range routes {
+		route := strings.ToLower(strings.TrimSpace(raw))
+		if route == "" {
+			continue
+		}
+		if route != "web" && route != "codex" {
+			return nil, fmt.Errorf("%w: invalid route %q", ErrInvalidRequest, raw)
+		}
+		if _, ok := seen[route]; ok {
+			continue
+		}
+		seen[route] = struct{}{}
+		out = append(out, route)
+	}
+	return out, nil
+}
+
+func parseAccessJSON(raw string, normalize func([]string) ([]string, error)) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var vals []string
+	if json.Unmarshal([]byte(raw), &vals) != nil {
+		return nil
+	}
+	out, err := normalize(vals)
+	if err != nil {
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalAccessJSON(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(vals)
+	return string(raw)
 }
 
 func (id *Identity) IsAdmin() bool {
@@ -61,12 +150,15 @@ func (id *Identity) IsAdmin() bool {
 }
 
 type UserKeyView struct {
-	ID         string  `json:"id"`
-	Name       string  `json:"name"`
-	Role       string  `json:"role"`
-	Enabled    bool    `json:"enabled"`
-	CreatedAt  *string `json:"created_at"`
-	LastUsedAt *string `json:"last_used_at"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Role            string   `json:"role"`
+	Enabled         bool     `json:"enabled"`
+	AllowedPlans    []string `json:"allowed_plans"`
+	AllowedRoutes   []string `json:"allowed_routes"`
+	AllowedGroupIDs []string `json:"allowed_group_ids"`
+	CreatedAt       *string  `json:"created_at"`
+	LastUsedAt      *string  `json:"last_used_at"`
 }
 
 type Service struct {
@@ -176,6 +268,8 @@ func (s *Service) Authenticate(token string) (*Identity, error) {
 		Role:            role,
 		Capabilities:    caps,
 		AllowedGroupIDs: allowedGroups,
+		AllowedPlans:    parseAccessJSON(uk.AllowedPlansJSON, NormalizePlans),
+		AllowedRoutes:   parseAccessJSON(uk.AllowedRoutesJSON, NormalizeRoutes),
 		RateLimitRPM:    uk.RateLimitRPM,
 	}, nil
 }
@@ -224,13 +318,31 @@ func toUserKeyView(uk database.UserKey) UserKeyView {
 			role = "admin"
 		}
 	}
+	plans := parseAccessJSON(uk.AllowedPlansJSON, NormalizePlans)
+	if plans == nil {
+		plans = []string{}
+	}
+	routes := parseAccessJSON(uk.AllowedRoutesJSON, NormalizeRoutes)
+	if routes == nil {
+		routes = []string{}
+	}
+	groups := []string{}
+	if strings.TrimSpace(uk.AllowedGroupIDs) != "" {
+		_ = json.Unmarshal([]byte(uk.AllowedGroupIDs), &groups)
+		if groups == nil {
+			groups = []string{}
+		}
+	}
 	return UserKeyView{
-		ID:         uk.ID,
-		Name:       uk.Name,
-		Role:       role,
-		Enabled:    uk.Enabled,
-		CreatedAt:  &created,
-		LastUsedAt: lastUsed,
+		ID:              uk.ID,
+		Name:            uk.Name,
+		Role:            role,
+		Enabled:         uk.Enabled,
+		AllowedPlans:    plans,
+		AllowedRoutes:   routes,
+		AllowedGroupIDs: groups,
+		CreatedAt:       &created,
+		LastUsedAt:      lastUsed,
 	}
 }
 
@@ -247,6 +359,20 @@ func (s *Service) ListUserKeys() ([]UserKeyView, error) {
 }
 
 func (s *Service) CreateUserKey(name string) (UserKeyView, string, error) {
+	return s.CreateUserKeyWithAccess(name, nil, nil)
+}
+
+// CreateUserKeyWithAccess creates a key optionally restricted to the given
+// plans/routes (empty = unrestricted).
+func (s *Service) CreateUserKeyWithAccess(name string, plans, routes []string) (UserKeyView, string, error) {
+	normalizedPlans, err := NormalizePlans(plans)
+	if err != nil {
+		return UserKeyView{}, "", err
+	}
+	normalizedRoutes, err := NormalizeRoutes(routes)
+	if err != nil {
+		return UserKeyView{}, "", err
+	}
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		trimmed = "user-" + uuid.NewString()[:8]
@@ -265,14 +391,16 @@ func (s *Service) CreateUserKey(name string) (UserKeyView, string, error) {
 	}
 	now := time.Now().UTC()
 	uk := database.UserKey{
-		ID:               "uk_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
-		Name:             trimmed,
-		KeyValue:         rawKey,
-		KeyHash:          hashKey(rawKey),
-		Enabled:          true,
-		CapabilitiesJSON: `["studio"]`,
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                "uk_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+		Name:              trimmed,
+		KeyValue:          rawKey,
+		KeyHash:           hashKey(rawKey),
+		Enabled:           true,
+		CapabilitiesJSON:  `["studio"]`,
+		AllowedPlansJSON:  marshalAccessJSON(normalizedPlans),
+		AllowedRoutesJSON: marshalAccessJSON(normalizedRoutes),
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if err := s.db.Create(&uk).Error; err != nil {
 		return UserKeyView{}, "", fmt.Errorf("create user key: %w", err)
@@ -281,8 +409,27 @@ func (s *Service) CreateUserKey(name string) (UserKeyView, string, error) {
 }
 
 func (s *Service) UpdateUserKey(keyID string, name *string, enabled *bool, newKey *string) (UserKeyView, error) {
-	if name == nil && enabled == nil && newKey == nil {
+	return s.UpdateUserKeyWithAccess(keyID, name, enabled, newKey, nil, nil)
+}
+
+// UpdateUserKeyWithAccess additionally updates plan/route restrictions when
+// plans/routes are non-nil; an explicit empty slice clears the restriction
+// back to unrestricted.
+func (s *Service) UpdateUserKeyWithAccess(keyID string, name *string, enabled *bool, newKey *string, plans, routes *[]string) (UserKeyView, error) {
+	if name == nil && enabled == nil && newKey == nil && plans == nil && routes == nil {
 		return UserKeyView{}, ErrInvalidRequest
+	}
+	var normalizedPlans, normalizedRoutes []string
+	var err error
+	if plans != nil {
+		if normalizedPlans, err = NormalizePlans(*plans); err != nil {
+			return UserKeyView{}, err
+		}
+	}
+	if routes != nil {
+		if normalizedRoutes, err = NormalizeRoutes(*routes); err != nil {
+			return UserKeyView{}, err
+		}
 	}
 	var uk database.UserKey
 	if err := s.db.Where("id = ?", keyID).First(&uk).Error; err != nil {
@@ -318,6 +465,12 @@ func (s *Service) UpdateUserKey(keyID string, name *string, enabled *bool, newKe
 		}
 		uk.KeyValue = trimmed
 		uk.KeyHash = hashKey(trimmed)
+	}
+	if plans != nil {
+		uk.AllowedPlansJSON = marshalAccessJSON(normalizedPlans)
+	}
+	if routes != nil {
+		uk.AllowedRoutesJSON = marshalAccessJSON(normalizedRoutes)
 	}
 	uk.UpdatedAt = time.Now().UTC()
 	if err := s.db.Save(&uk).Error; err != nil {

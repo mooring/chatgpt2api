@@ -319,15 +319,18 @@ func isTerminalRefreshError(statusCode int, errorCode, description string) bool 
 		strings.Contains(strings.ToLower(description), "session has ended")
 }
 
+// oauthRawResponseText bounds raw to limit runes so multibyte text is never
+// cut mid-rune; the note still reports the original byte count.
 func oauthRawResponseText(raw []byte, limit int) string {
 	text := strings.TrimSpace(string(raw))
 	if text == "" || limit <= 0 {
 		return text
 	}
-	if len(text) <= limit {
+	runes := []rune(text)
+	if len(runes) <= limit {
 		return text
 	}
-	return fmt.Sprintf("%s...（已截断，原始响应共 %d 字节）", text[:limit], len(text))
+	return fmt.Sprintf("%s...（已截断，原始响应共 %d 字节）", string(runes[:limit]), len(text))
 }
 
 func ParseJWTClaims(token string) JWTClaims {

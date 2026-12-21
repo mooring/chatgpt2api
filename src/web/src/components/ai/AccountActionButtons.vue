@@ -50,6 +50,8 @@ const emit = defineEmits<{
   (e: 'sync-account'): void
   (e: 'refresh-access-token'): void
   (e: 'memory-action', action: AccountMemoryAction): void
+  (e: 'clear-cooldown'): void
+  (e: 'clear-conversations'): void
   (e: 'remove'): void
 }>()
 
@@ -86,6 +88,21 @@ const menuItems = computed<ActionMenuItem[]>(() => actionMenuGroups(
     danger: action.key === 'clear_memory',
     disabled: props.busy,
   })),
+  props.item.cooldown_kind
+    ? [{
+        key: 'clear-cooldown',
+        label: '解除冷却',
+        disabled: props.busy,
+      }]
+    : [],
+  [
+    {
+      key: 'clear-conversations',
+      label: '清空官网聊天',
+      danger: true,
+      disabled: props.busy,
+    },
+  ],
   [
     {
       key: 'toggle-enabled',
@@ -110,6 +127,8 @@ function handleSelect(key: string) {
   if (key === 'toggle-enabled') emit('toggle-enabled')
   if (key === 'sync-account') emit('sync-account')
   if (key === 'refresh-access-token') emit('refresh-access-token')
+  if (key === 'clear-cooldown') emit('clear-cooldown')
+  if (key === 'clear-conversations') emit('clear-conversations')
   if (key === 'remove') emit('remove')
 }
 </script>

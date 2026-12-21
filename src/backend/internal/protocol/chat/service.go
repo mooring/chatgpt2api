@@ -258,35 +258,80 @@ func (s *Service) ExecuteConversation(
 		meta.AccountID = acc.ID
 		meta.AccountEmail = acc.Email
 
-		proxyURL := s.accountSvc.ResolveProxyForAccount(acc)
-		var refs []chatgpt.UploadedFile
-		for idx, imgBytes := range images {
-			if up, uErr := s.upstream.UploadImage(ctx, acc, proxyURL, imgBytes, fmt.Sprintf("img_%d.png", idx+1)); uErr == nil {
-				refs = append(refs, up)
+		// One account may be retried once after an inline 401 token refresh;
+		// that retry does not consume another account attempt.
+		refreshed := false
+		succeeded := false
+		var res chatgpt.ConversationResult
+		var proxyURL string
+		for {
+			proxyURL = s.accountSvc.ResolveProxyForAccount(acc)
+			var refs []chatgpt.UploadedFile
+			for idx, imgBytes := range images {
+				if up, uErr := s.upstream.UploadImage(ctx, acc, proxyURL, imgBytes, fmt.Sprintf("img_%d.png", idx+1)); uErr == nil {
+					refs = append(refs, up)
+				}
 			}
-		}
 
-		res, err := s.upstream.StreamConversation(ctx, acc, proxyURL, chatgpt.ConversationRequest{
-			Model:           model,
-			Messages:        msgs,
-			HistoryDisabled: true,
-			WebSearch:       webSearch,
-			ThinkingEffort:  NormalizeThinkingEffort(thinkingEffort),
-			References:      refs,
-		}, onDelta)
-		if err != nil {
+			deltaEmitted := false
+			var streamErr error
+			res, streamErr = s.upstream.StreamConversation(ctx, acc, proxyURL, chatgpt.ConversationRequest{
+				Model:           model,
+				Messages:        msgs,
+				HistoryDisabled: true,
+				WebSearch:       webSearch,
+				ThinkingEffort:  NormalizeThinkingEffort(thinkingEffort),
+				References:      refs,
+			}, func(delta string) error {
+				deltaEmitted = true
+				if onDelta == nil {
+					return nil
+				}
+				return onDelta(delta)
+			})
+			if streamErr == nil {
+				succeeded = true
+				break
+			}
+			err = streamErr
 			lastErr = err
 			var upErr *chatgpt.UpstreamError
-			if errors.As(err, &upErr) {
-				s.accountSvc.RecordOutcome(acc.ID, false, upErr.RateLimited, upErr.AuthInvalid, upErr.Message)
-				if upErr.RateLimited || upErr.AuthInvalid {
+			if !errors.As(err, &upErr) {
+				s.accountSvc.RecordOutcome(acc.ID, false, false, false, err.Error())
+				return chatgpt.ConversationResult{}, meta, err
+			}
+			if upErr.AuthInvalid && !refreshed && res.ConversationID == "" && !deltaEmitted {
+				refreshedAcc, authFailed, refreshErr := s.accountSvc.RefreshAfter401(ctx, acc)
+				if refreshErr == nil {
+					acc = refreshedAcc
+					refreshed = true
 					continue
 				}
-			} else {
-				s.accountSvc.RecordOutcome(acc.ID, false, false, false, err.Error())
+				if authFailed {
+					s.accountSvc.RecordOutcome(acc.ID, false, false, true, upErr.Message)
+				} else {
+					// Transient refresh failure: fail over without marking
+					// the account abnormal.
+					s.accountSvc.RecordOutcome(acc.ID, false, false, false,
+						fmt.Sprintf("401 后刷新 Access Token 失败：%v", refreshErr))
+				}
+				break
+			}
+			s.accountSvc.RecordOutcome(acc.ID, false, upErr.RateLimited, upErr.AuthInvalid, upErr.Message)
+			if upErr.RateLimited || upErr.AuthInvalid {
+				break
 			}
 			return chatgpt.ConversationResult{}, meta, err
 		}
+		if !succeeded {
+			// The inner loop broke out on a failover-worthy failure
+			// (rate-limited, auth-invalid, or refresh failure).
+			if attempt == maxAttempts {
+				return chatgpt.ConversationResult{}, meta, lastErr
+			}
+			continue
+		}
+		lastErr = nil
 		s.accountSvc.RecordOutcome(acc.ID, true, false, false, "")
 		meta.ConversationID = res.ConversationID
 		if len(res.ImageFileIDs) > 0 && s.imageSaver != nil {
@@ -938,8 +983,13 @@ func httpStatusFromErr(err error) int {
 		return http.StatusServiceUnavailable
 	}
 	var upErr *chatgpt.UpstreamError
-	if errors.As(err, &upErr) && upErr.StatusCode >= 400 {
-		return upErr.StatusCode
+	if errors.As(err, &upErr) {
+		if upErr.PrepareRejected {
+			return http.StatusUnprocessableEntity
+		}
+		if upErr.StatusCode >= 400 {
+			return upErr.StatusCode
+		}
 	}
 	return http.StatusBadGateway
 }

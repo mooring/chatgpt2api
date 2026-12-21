@@ -55,9 +55,11 @@ export interface StudioConversation {
 export interface StudioReferenceImage {
   id: string
   name: string
-  type: string
-  size: number
-  dataUrl: string
+  /** Authenticated upload URL (/api/uploads/<name>); the only form new
+   * references persist. Display requires fetch-with-auth -> blob URL. */
+  url?: string
+  /** Legacy inline image from history written before upload URLs. */
+  dataUrl?: string
 }
 
 export type StudioReference = StudioReferenceImage

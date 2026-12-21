@@ -547,7 +547,23 @@ function reorderConversation(sourceId: string, targetId: string) {
   conversationActionsRuntime.reorderConversation(sourceId, targetId)
 }
 
+function conversationRunningCount(id: string) {
+  return conversationRuntimeIndex.value.runningCounts[id] || 0
+}
+
+function hasRunningConversation() {
+  return Object.values(conversationRuntimeIndex.value.runningCounts).some((count) => count > 0)
+}
+
 async function deleteConversation(id: string) {
+  // A conversation that is still generating must not be deleted; other
+  // conversations remain deletable while one is running. Check both before
+  // the confirmation dialog and again after it, since generation may start
+  // while the dialog is open.
+  if (conversationRunningCount(id) > 0) {
+    toast.error('该对话正在生成，无法删除')
+    return
+  }
   const conversation = conversationActionsRuntime.prepareDeleteConversation(id)
   if (!conversation) return
   const ok = await confirmDialog.ask({
@@ -557,10 +573,18 @@ async function deleteConversation(id: string) {
     cancelText: '取消',
   })
   if (!ok) return
+  if (conversationRunningCount(id) > 0) {
+    toast.error('该对话正在生成，无法删除')
+    return
+  }
   conversationActionsRuntime.deleteConversation(id)
 }
 
 async function confirmClearHistory() {
+  if (hasRunningConversation()) {
+    toast.error('有对话正在生成，无法清空历史')
+    return
+  }
   if (!conversationActionsRuntime.prepareClearHistory()) return
   const ok = await confirmDialog.ask({
     title: '清空历史',
@@ -569,6 +593,10 @@ async function confirmClearHistory() {
     cancelText: '取消',
   })
   if (!ok) return
+  if (hasRunningConversation()) {
+    toast.error('有对话正在生成，无法清空历史')
+    return
+  }
   conversationActionsRuntime.clearHistory()
   isMobileHistoryOpen.value = false
 }
@@ -612,8 +640,13 @@ function stopStreaming() {
 }
 
 async function appendFiles(files: File[]) {
-  const added = await referenceRuntime.append(files)
-  if (added && composeMode.value !== 'chat' && composeMode.value !== 'file') composerRuntime.activateImageMode()
+  try {
+    const added = await referenceRuntime.append(files)
+    if (added && composeMode.value !== 'chat' && composeMode.value !== 'file') composerRuntime.activateImageMode()
+    else if (!added && files.length) toast.error('仅支持 PNG、JPEG、WebP、GIF 参考图，最多 8 张')
+  } catch (error) {
+    toast.error(studioErrorMessage(error, '参考图上传失败'))
+  }
 }
 
 function cleanAssetText(value: unknown) {
@@ -686,7 +719,13 @@ async function referenceGeneratedImage(asset: StudioImageAssetView, name: string
     return
   }
 
-  const added = await referenceRuntime.append([file])
+  let added = false
+  try {
+    added = await referenceRuntime.append([file])
+  } catch (error) {
+    toast.error(studioErrorMessage(error, '参考图上传失败'))
+    return
+  }
   if (!added) {
     toast.error('最多只能添加 8 张参考图')
     return
@@ -723,13 +762,16 @@ async function submitInpaintEdit(payload: { prompt: string; markedImage: File })
   const prompt = cleanAssetText(payload.prompt)
   if (!target || !prompt) return
 
-  let sourceFile: File
+  const sourceUrl = imageAssetSource(target.asset)
+  if (!sourceUrl) {
+    toast.error('图片没有可用于局部修改的地址')
+    return
+  }
   let referenceImage: StudioReferenceImage
   try {
-    sourceFile = await imageAssetToFile(target.asset, target.name)
     referenceImage = await messageReferenceImageFromFile(payload.markedImage)
   } catch (error) {
-    toast.error(studioErrorMessage(error, '局部修改图片读取失败'))
+    toast.error(studioErrorMessage(error, '局部修改图片上传失败'))
     return
   }
 
@@ -741,7 +783,7 @@ async function submitInpaintEdit(payload: { prompt: string; markedImage: File })
   ].join('\n')
   const ok = await sendImageEditRequest({
     prompt: requestPrompt,
-    files: [sourceFile, payload.markedImage],
+    referenceUrls: [sourceUrl, referenceImage.url || ''].filter(Boolean),
     userContent: `局部修改：${prompt}`,
     referenceImages: [referenceImage],
     assistantContent: '局部修改任务已提交',

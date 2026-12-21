@@ -3,7 +3,7 @@
     <input
       ref="fileInputRef"
       type="file"
-      accept="image/*"
+      accept="image/png,image/jpeg,image/webp,image/gif"
       multiple
       class="hidden"
       @change="handleFileChange"
@@ -38,8 +38,7 @@
           <div v-if="canAttachReferences && references.length" class="attach-images">
             <div v-for="(source, index) in references" :key="source.id" class="chat-attachment-preview">
               <button type="button" class="studio-reference-preview" :title="source.name" @click.stop="$emit('preview-reference', source)">
-                <img v-if="source.dataUrl" :src="source.dataUrl" :alt="source.name" />
-                <Icon v-else icon="lucide:image" class="h-5 w-5" />
+                <StudioReferenceThumb :source="source.url || source.dataUrl" :alt="source.name" />
               </button>
               <button type="button" class="chat-attachment-remove" :aria-label="`移除 ${source.name}`" @click.stop="$emit('remove-reference', index)">
                 <Icon icon="lucide:x" class="h-3.5 w-3.5" />
@@ -344,6 +343,7 @@ import type { ActionMenuItem } from 'nanocat-ui'
 import FloatingActionMenu from '@/components/ai/FloatingActionMenu.vue'
 import { GroupedSelectMenu } from 'nanocat-ui'
 import StudioToolbarSelectButton from '@/components/studio/StudioToolbarSelectButton.vue'
+import StudioReferenceThumb from '@/components/studio/StudioReferenceThumb.vue'
 import {
   DEFAULT_IMAGE_SIZE,
   imageCountOptions,
@@ -757,7 +757,7 @@ function handleDragLeave(event: DragEvent) {
 }
 
 function isImageFile(file: File) {
-  return file.type.startsWith('image/') || /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(file.name)
+  return /image\/(png|jpeg|webp|gif)/.test(file.type) || /\.(gif|jpe?g|png|webp)$/i.test(file.name)
 }
 
 function handleOutsideClick(event: MouseEvent) {

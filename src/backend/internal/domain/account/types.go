@@ -89,6 +89,14 @@ type AccountRow struct {
 	SuccessCount               int64          `json:"success_count"`
 	FailureCount               int64          `json:"failure_count"`
 	ImageInflight              int            `json:"image_inflight"`
+	UploadInflight             int            `json:"upload_inflight"`
+	CooldownKind               string         `json:"cooldown_kind"` // "" | "image" | "upload"
+	CooldownUntil              *int64         `json:"cooldown_until"`
+	CooldownReason             string         `json:"cooldown_reason"`
+	ImageCooldownUntil         int64          `json:"image_cooldown_until"`
+	UploadCooldownUntil        int64          `json:"upload_cooldown_until"`
+	DailyImageDate             string         `json:"daily_image_date"`
+	DailyImageCount            int            `json:"daily_image_count"`
 	LastRemoteCheckResult      string         `json:"last_remote_check_result"`
 	LastRemoteCheckAttemptAt   *int64         `json:"last_remote_check_attempt_at"`
 	LastRemoteCheckedAt        *int64         `json:"last_remote_checked_at"`
@@ -234,8 +242,18 @@ type UpstreamMemoryOutcome struct {
 	Error     string
 }
 
+// UpstreamClearConversationsOutcome describes clearing the account's
+// official-site conversations (PATCH /conversations {is_visible:false}).
+// StatusCode carries the upstream HTTP status (401 drives the
+// RefreshAfter401 retry); Error is empty on success.
+type UpstreamClearConversationsOutcome struct {
+	StatusCode int
+	Error      string
+}
+
 // UpstreamOps is a seam implemented by the upstream ChatGPT client.
 type UpstreamOps interface {
 	SyncAccount(ctx context.Context, acc database.UpstreamAccount, proxyURL string) UpstreamSyncOutcome
 	ManageMemory(ctx context.Context, acc database.UpstreamAccount, action string, proxyURL string) UpstreamMemoryOutcome
+	ClearConversations(ctx context.Context, acc database.UpstreamAccount, proxyURL string) UpstreamClearConversationsOutcome
 }

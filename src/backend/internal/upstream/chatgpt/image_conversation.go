@@ -61,7 +61,7 @@ func (c *Client) prepareImageConversation(
 		return "", fmt.Errorf("image conversation prepare failed: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return "", newUpstreamError(resp.StatusCode, resp.Bytes())
+		return "", newUpstreamErrorWithHeaders(resp.StatusCode, resp.Bytes(), resp.Header)
 	}
 	var out struct {
 		ConduitToken string `json:"conduit_token"`

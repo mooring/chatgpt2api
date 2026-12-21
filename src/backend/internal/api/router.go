@@ -22,6 +22,7 @@ import (
 	"chatgpt2api/internal/domain/remoteimport"
 	"chatgpt2api/internal/domain/retention"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/domain/upload"
 	"chatgpt2api/internal/protocol/chat"
 	"chatgpt2api/internal/webui"
 )
@@ -43,6 +44,7 @@ type Dependencies struct {
 	Prompt       *prompt.Service
 	Backup       *backup.Service
 	Retention    *retention.Service
+	Upload       *upload.Service
 	WebUI        *webui.Handler
 }
 
@@ -62,6 +64,7 @@ func NewRouter(d Dependencies) http.Handler {
 	mountSystemRoutes(r, d)
 	mountAccountRoutes(r, d)
 	mountImageTaskRoutes(r, d)
+	mountUploadRoutes(r, d)
 	mountPromptRoutes(r, d)
 	mountAIRoutes(r, d)
 

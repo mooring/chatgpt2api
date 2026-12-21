@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { resolveReferenceImageSrc, uploadReferenceImage } from '@/api/uploads'
 import type { StudioPreviewImage, StudioReference, StudioReferenceImage } from '@/components/studio/types'
 import { createStudioId } from './studioConversationState'
 
@@ -8,27 +9,18 @@ export type StudioReferenceRuntimeOptions = {
   maxFiles?: number
 }
 
+// The upload endpoint accepts PNG/JPEG/WebP/GIF (magic-byte checked, 10MB).
 function isImageFile(file: File) {
-  return file.type.startsWith('image/') || /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(file.name)
+  return /image\/(png|jpeg|webp|gif)/.test(file.type) || /\.(gif|jpe?g|png|webp)$/i.test(file.name)
 }
 
-function readFileAsDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result || ''))
-    reader.onerror = () => reject(new Error('读取参考图失败'))
-    reader.readAsDataURL(file)
-  })
-}
-
+/** Upload the picked file right away; state keeps only {id, name, url}. */
 export async function createStudioReferenceFromFile(file: File): Promise<StudioReference> {
-  const dataUrl = await readFileAsDataUrl(file)
+  const uploaded = await uploadReferenceImage(file)
   return {
     id: createStudioId('source'),
     name: file.name || '参考图',
-    type: file.type || 'image/png',
-    size: file.size,
-    dataUrl,
+    url: uploaded.url,
   }
 }
 
@@ -36,15 +28,18 @@ export function toStudioMessageReferenceImage(reference: StudioReference): Studi
   return {
     id: reference.id,
     name: reference.name,
-    type: reference.type,
-    size: reference.size,
+    url: reference.url,
     dataUrl: reference.dataUrl,
   }
 }
 
+/** Source string sent to image/chat/file entry points for a reference. */
+export function studioReferenceSource(reference: StudioReferenceImage): string {
+  return reference.url || reference.dataUrl || ''
+}
+
 export function useStudioReferenceRuntime(options: StudioReferenceRuntimeOptions = {}) {
   const maxFiles = options.maxFiles || DEFAULT_MAX_REFERENCE_FILES
-  const files = ref<File[]>([])
   const references = ref<StudioReference[]>([])
   const preview = ref<StudioPreviewImage | null>(null)
 
@@ -55,41 +50,41 @@ export function useStudioReferenceRuntime(options: StudioReferenceRuntimeOptions
   function messageReferenceImages(): StudioReferenceImage[] {
     return references.value
       .map(toStudioMessageReferenceImage)
-      .filter((reference) => reference.dataUrl)
+      .filter((reference) => studioReferenceSource(reference))
       .slice(0, maxFiles)
   }
 
-  function selectedFiles() {
-    return files.value.slice(0, maxFiles)
+  function referenceUrls(): string[] {
+    return references.value.map(studioReferenceSource).filter(Boolean).slice(0, maxFiles)
   }
 
   async function append(nextFiles: File[]) {
-    const remaining = Math.max(0, maxFiles - files.value.length)
+    const remaining = Math.max(0, maxFiles - references.value.length)
     const imageFiles = nextFiles.filter(isImageFile).slice(0, remaining)
     if (!imageFiles.length) return false
 
     for (const file of imageFiles) {
       const reference = await createStudioReferenceFromFile(file)
-      files.value.push(file)
       references.value.push(reference)
     }
     return true
   }
 
   function remove(index: number) {
-    files.value.splice(index, 1)
     references.value.splice(index, 1)
   }
 
   function clear() {
-    files.value = []
     references.value = []
   }
 
-  function open(reference: StudioReference) {
-    if (!reference.dataUrl) return
+  async function open(reference: StudioReference) {
+    const source = studioReferenceSource(reference)
+    if (!source) return
+    const src = await resolveReferenceImageSrc(source).catch(() => '')
+    if (!src) return
     preview.value = {
-      src: reference.dataUrl,
+      src,
       name: reference.name,
     }
   }
@@ -104,10 +99,9 @@ export function useStudioReferenceRuntime(options: StudioReferenceRuntimeOptions
   }
 
   return {
-    files,
     references,
     preview,
-    selectedFiles,
+    referenceUrls,
     attachmentNames,
     messageReferenceImages,
     append,

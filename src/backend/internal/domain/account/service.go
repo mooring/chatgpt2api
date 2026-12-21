@@ -36,30 +36,102 @@ type Service struct {
 	progMu   sync.RWMutex
 	progress map[string]*OperationProgress
 
-	poolMu        sync.Mutex
-	rrCursor      int
-	imageInflight map[uint64]int
+	poolMu   sync.Mutex
+	rrCursor int
+	// legacyLeases holds leases acquired through SelectAccount(true) so
+	// ReleaseImageSlot can settle them; new callers use AcquireImageAccount.
+	legacyLeases map[uint64][]*ImageLease
 
 	accLocksMu sync.Mutex
-	accLocks   map[uint64]*sync.Mutex
+	accLocks   map[string]*sync.Mutex
+
+	refreshTokenFn RefreshTokenFunc
 }
+
+// RefreshTokenFunc exchanges a Refresh Token for a fresh Access Token,
+// reporting terminal=true when upstream definitively invalidates the refresh
+// token. It matches oauth.RefreshAccessToken and is a seam for tests.
+type RefreshTokenFunc func(ctx context.Context, refreshToken, proxyURL string, skipSSL bool) (oauth.TokenResult, bool, error)
 
 func NewService(db *gorm.DB, settingsSvc *settings.Service, proxySvc *proxy.Service) *Service {
 	return &Service{
-		db:            db,
-		settingsSvc:   settingsSvc,
-		proxySvc:      proxySvc,
-		oauthMgr:      oauth.NewManager(),
-		progress:      make(map[string]*OperationProgress),
-		imageInflight: make(map[uint64]int),
-		accLocks:      make(map[uint64]*sync.Mutex),
+		db:             db,
+		settingsSvc:    settingsSvc,
+		proxySvc:       proxySvc,
+		oauthMgr:       oauth.NewManager(),
+		progress:       make(map[string]*OperationProgress),
+		legacyLeases:   make(map[uint64][]*ImageLease),
+		accLocks:       make(map[string]*sync.Mutex),
+		refreshTokenFn: oauth.RefreshAccessToken,
 	}
+}
+
+// SetRefreshTokenFunc overrides the OAuth refresh implementation (tests).
+// Passing nil restores oauth.RefreshAccessToken.
+func (s *Service) SetRefreshTokenFunc(fn RefreshTokenFunc) {
+	if fn == nil {
+		fn = oauth.RefreshAccessToken
+	}
+	s.refreshTokenFn = fn
+}
+
+func (s *Service) refreshToken() RefreshTokenFunc {
+	if s.refreshTokenFn != nil {
+		return s.refreshTokenFn
+	}
+	return oauth.RefreshAccessToken
 }
 
 func (s *Service) SetUpstreamOps(ops UpstreamOps) {
 	s.opsMu.Lock()
 	s.upstreamOps = ops
 	s.opsMu.Unlock()
+}
+
+// adoptSiblingToken implements the same-email double-check: if another row
+// for this email was refreshed after the caller's snapshot was taken, copy
+// its credential fields onto this row instead of spending another OAuth
+// refresh (which would rotate the shared refresh token again). Caller
+// must hold the identity lock. snapshotAT is the caller's pre-lock token.
+func (s *Service) adoptSiblingToken(current database.UpstreamAccount, snapshotAT string) (database.UpstreamAccount, bool) {
+	email := strings.TrimSpace(current.Email)
+	if email == "" {
+		return current, false
+	}
+	var siblings []database.UpstreamAccount
+	if err := s.db.Where("LOWER(email) = ? AND id <> ?", strings.ToLower(email), current.ID).
+		Order("last_refreshed_at DESC").Find(&siblings).Error; err != nil {
+		return current, false
+	}
+	for _, sib := range siblings {
+		if sib.AccessToken == "" || sib.AccessToken == snapshotAT || sib.AccessToken == current.AccessToken {
+			continue
+		}
+		if sib.LastRefreshedAt == nil {
+			continue
+		}
+		if current.LastRefreshedAt != nil && !sib.LastRefreshedAt.After(*current.LastRefreshedAt) {
+			continue
+		}
+		current.AccessToken = sib.AccessToken
+		current.AccessTokenHash = sib.AccessTokenHash
+		if sib.RefreshToken != "" {
+			current.RefreshToken = sib.RefreshToken
+		}
+		if sib.IDToken != "" {
+			current.IDToken = sib.IDToken
+		}
+		current.RefreshTokenInvalid = false
+		current.RefreshTokenInvalidMsg = ""
+		current.TokenExpiresAt = sib.TokenExpiresAt
+		current.LastRefreshedAt = sib.LastRefreshedAt
+		current.UpdatedAt = time.Now().UTC()
+		if err := s.persistTokenFields(current); err != nil {
+			return current, false
+		}
+		return current, true
+	}
+	return current, false
 }
 
 // BackfillDeviceIDs assigns a persistent device ID to accounts imported before
@@ -93,15 +165,63 @@ func (s *Service) OAuthManager() *oauth.Manager {
 	return s.oauthMgr
 }
 
-func (s *Service) accountLock(id uint64) *sync.Mutex {
+// identityLock serializes OAuth refresh (and other per-account mutation)
+// by account identity: email when known, so duplicate rows for the same
+// upstream account cannot race a refresh-token rotation; account ID
+// otherwise. Callers must double-check stored state inside the lock.
+func (s *Service) identityLock(email string, id uint64) *sync.Mutex {
+	key := "id:" + formatAccountID(id)
+	if e := strings.ToLower(strings.TrimSpace(email)); e != "" {
+		key = "email:" + e
+	}
 	s.accLocksMu.Lock()
 	defer s.accLocksMu.Unlock()
-	l, ok := s.accLocks[id]
+	l, ok := s.accLocks[key]
 	if !ok {
 		l = &sync.Mutex{}
-		s.accLocks[id] = l
+		s.accLocks[key] = l
 	}
 	return l
+}
+
+// savePreservingCooldown persists acc without clobbering the dual-track
+// cooldown/inflight/daily columns, which are owned by image leases and
+// may have changed since acc was loaded.
+func (s *Service) savePreservingCooldown(acc *database.UpstreamAccount) error {
+	var cur database.UpstreamAccount
+	if err := s.db.Select("image_inflight", "upload_inflight", "image_cooldown_until",
+		"upload_cooldown_until", "cooldown_reason", "image_cooldown_streak",
+		"upload_cooldown_streak", "daily_image_date", "daily_image_count").
+		First(&cur, acc.ID).Error; err == nil {
+		acc.ImageInflight = cur.ImageInflight
+		acc.UploadInflight = cur.UploadInflight
+		acc.ImageCooldownUntil = cur.ImageCooldownUntil
+		acc.UploadCooldownUntil = cur.UploadCooldownUntil
+		acc.CooldownReason = cur.CooldownReason
+		acc.ImageCooldownStreak = cur.ImageCooldownStreak
+		acc.UploadCooldownStreak = cur.UploadCooldownStreak
+		acc.DailyImageDate = cur.DailyImageDate
+		acc.DailyImageCount = cur.DailyImageCount
+	}
+	return s.db.Save(acc).Error
+}
+
+// persistTokenFields writes only credential columns after an OAuth
+// refresh, leaving cooldown/inflight columns to their lease owner.
+func (s *Service) persistTokenFields(acc database.UpstreamAccount) error {
+	return s.db.Model(&database.UpstreamAccount{}).Where("id = ?", acc.ID).
+		Updates(map[string]any{
+			"access_token":              acc.AccessToken,
+			"access_token_hash":         acc.AccessTokenHash,
+			"refresh_token":             acc.RefreshToken,
+			"id_token":                  acc.IDToken,
+			"refresh_token_invalid":     acc.RefreshTokenInvalid,
+			"refresh_token_invalid_msg": acc.RefreshTokenInvalidMsg,
+			"token_expires_at":          acc.TokenExpiresAt,
+			"last_refreshed_at":         acc.LastRefreshedAt,
+			"updated_at":                acc.UpdatedAt,
+			"version":                   gorm.Expr("version + 1"),
+		}).Error
 }
 
 func AccessTokenDigest(token string) string {
@@ -243,7 +363,38 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 		}
 	}
 
-	// Backend status precedence: disabled -> rate limited -> abnormal -> active
+	// Dual-track cooldown projection: the later active track wins.
+	nowUnix := now.Unix()
+	cooldownKind := ""
+	var cooldownUntil *int64
+	imageCooling := acc.ImageCooldownUntil > nowUnix ||
+		(acc.RateLimitedUntil != nil && acc.RateLimitedUntil.After(now))
+	uploadCooling := acc.UploadCooldownUntil > nowUnix
+	if imageCooling || uploadCooling {
+		until := acc.ImageCooldownUntil
+		if acc.RateLimitedUntil != nil && acc.RateLimitedUntil.Unix() > until {
+			until = acc.RateLimitedUntil.Unix()
+		}
+		cooldownKind = "image"
+		if uploadCooling && acc.UploadCooldownUntil >= until {
+			cooldownKind = "upload"
+			until = acc.UploadCooldownUntil
+		}
+		cooldownUntil = &until
+	}
+	cooldownReason := acc.CooldownReason
+	if cooldownKind != "" && cooldownReason == "" {
+		cooldownReason = cleanErrorDisplay(acc.StatusReason)
+	}
+	dailyCount := 0
+	if acc.DailyImageDate == ShanghaiDate(now) {
+		dailyCount = acc.DailyImageCount
+	}
+
+	// Backend status precedence: disabled -> cooling -> abnormal -> active.
+	// A bare legacy status="limited" no longer projects as limited: startup
+	// migration folds it into the image cooldown, and sync/RecordOutcome
+	// now write cooldown columns instead.
 	backendStatus, statusCat, statusLabel, statusTone := "正常", "normal", "正常", "success"
 	reasonCode := ""
 	reason := cleanErrorDisplay(acc.StatusReason)
@@ -251,9 +402,12 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 	if !acc.Enabled || acc.Status == "disabled" || acc.Status == "禁用" {
 		backendStatus, statusCat, statusLabel, statusTone = "禁用", "disabled", "禁用", "neutral"
 		reasonCode = "disabled"
-	} else if acc.Status == "limited" || acc.Status == "限流" || (acc.RateLimitedUntil != nil && acc.RateLimitedUntil.After(now)) {
+	} else if cooldownKind != "" {
 		backendStatus, statusCat, statusLabel, statusTone = "限流", "limited", "限流", "warning"
 		reasonCode = "image_quota_exhausted"
+		if cooldownKind == "upload" {
+			reasonCode = "upload_limit"
+		}
 	} else if acc.Status == "abnormal" || acc.Status == "异常" || acc.Status == "auth_invalid" || credAvail == "unavailable" {
 		backendStatus, statusCat, statusLabel, statusTone = "异常", "abnormal", "异常", "error"
 		if credAvail == "unavailable" {
@@ -381,9 +535,7 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 		displayName = "Account #" + formatAccountID(acc.ID)
 	}
 
-	s.poolMu.Lock()
-	inflight := s.imageInflight[acc.ID]
-	s.poolMu.Unlock()
+	inflight := acc.ImageInflight
 
 	createdTs := acc.CreatedAt.Unix()
 	var lastUsedTs, lastSyncedTs, lastRefTs *int64
@@ -473,6 +625,14 @@ func (s *Service) ProjectRow(acc database.UpstreamAccount, groups map[string]dat
 		SuccessCount:               acc.SuccessCount,
 		FailureCount:               acc.ErrorCount,
 		ImageInflight:              inflight,
+		UploadInflight:             acc.UploadInflight,
+		CooldownKind:               cooldownKind,
+		CooldownUntil:              cooldownUntil,
+		CooldownReason:             cooldownReason,
+		ImageCooldownUntil:         acc.ImageCooldownUntil,
+		UploadCooldownUntil:        acc.UploadCooldownUntil,
+		DailyImageDate:             acc.DailyImageDate,
+		DailyImageCount:            dailyCount,
 		LastRemoteCheckResult:      meta.LastRemoteCheckRes,
 		LastRemoteCheckAttemptAt:   meta.LastRemoteAttemptAt,
 		LastRemoteCheckedAt:        lastSyncedTs,
@@ -728,7 +888,7 @@ func (s *Service) ImportAccounts(ctx context.Context, inputs []ImportInput, targ
 			}
 			if changed {
 				existing.UpdatedAt = now
-				if err := s.db.Save(existing).Error; err != nil {
+				if err := s.savePreservingCooldown(existing); err != nil {
 					appendFailure("import_account", formatAccountID(existing.ID), email, "update_failed", err.Error())
 				} else {
 					res.UpdatedIDs = append(res.UpdatedIDs, formatAccountID(existing.ID))
@@ -1269,9 +1429,46 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount, ad
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				lock := s.accountLock(a.ID)
+				lock := s.identityLock(a.Email, a.ID)
 				lock.Lock()
 				defer lock.Unlock()
+
+				// Double-check inside the identity lock: a concurrent
+				// refresh (401 inline, lifecycle, or a same-email sibling
+				// row) may already have rotated the token.
+				snapshotAT := a.AccessToken
+				if current, err := s.GetByID(formatAccountID(a.ID)); err == nil {
+					a = current
+				}
+				if a.AccessToken != "" && a.AccessToken != snapshotAT {
+					mu.Lock()
+					refreshed++
+					updatedIDs = append(updatedIDs, formatAccountID(a.ID))
+					updatedAccounts = append(updatedAccounts, a)
+					events = append(events, OperationEvent{
+						Sequence: len(events) + 1, Timestamp: time.Now().UTC().Format(time.RFC3339),
+						AccountID: formatAccountID(a.ID), AccountLabel: a.Email,
+						Action: "refresh_access_token", Status: "success", Tone: "success", Message: "Access Token 已由并发刷新更新",
+					})
+					mu.Unlock()
+					s.bumpProgress(p)
+					return
+				}
+				if adopted, ok := s.adoptSiblingToken(a, snapshotAT); ok {
+					a = adopted
+					mu.Lock()
+					refreshed++
+					updatedIDs = append(updatedIDs, formatAccountID(a.ID))
+					updatedAccounts = append(updatedAccounts, a)
+					events = append(events, OperationEvent{
+						Sequence: len(events) + 1, Timestamp: time.Now().UTC().Format(time.RFC3339),
+						AccountID: formatAccountID(a.ID), AccountLabel: a.Email,
+						Action: "refresh_access_token", Status: "success", Tone: "success", Message: "Access Token 已由同邮箱账号刷新更新",
+					})
+					mu.Unlock()
+					s.bumpProgress(p)
+					return
+				}
 
 				if strings.TrimSpace(a.RefreshToken) == "" {
 					mu.Lock()
@@ -1288,7 +1485,7 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount, ad
 
 				proxyURL := s.resolveAccountProxy(a)
 				cfg := s.settingsSvc.Get()
-				tok, terminal, err := oauth.RefreshAccessToken(context.Background(), a.RefreshToken, proxyURL, cfg.ProxyRuntime.SkipSSLVerify)
+				tok, terminal, err := s.refreshToken()(context.Background(), a.RefreshToken, proxyURL, cfg.ProxyRuntime.SkipSSLVerify)
 				now := time.Now().UTC()
 				if err != nil {
 					if terminal {
@@ -1296,7 +1493,7 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount, ad
 					}
 					a.RefreshTokenInvalidMsg = err.Error()
 					a.UpdatedAt = now
-					_ = s.db.Save(&a).Error
+					_ = s.persistTokenFields(a)
 					mu.Lock()
 					errs = append(errs, MutationError{ID: formatAccountID(a.ID), Code: "refresh_failed", Message: err.Error()})
 					events = append(events, OperationEvent{
@@ -1309,22 +1506,8 @@ func (s *Service) RefreshAccessTokenAsync(targets []database.UpstreamAccount, ad
 					return
 				}
 
-				claims := oauth.ParseJWTClaims(tok.AccessToken)
-				a.AccessToken = tok.AccessToken
-				a.AccessTokenHash = AccessTokenDigest(tok.AccessToken)
-				if tok.RefreshToken != "" {
-					a.RefreshToken = tok.RefreshToken
-				}
-				if tok.IDToken != "" {
-					a.IDToken = tok.IDToken
-				}
-				a.RefreshTokenInvalid = false
-				a.RefreshTokenInvalidMsg = ""
-				a.TokenExpiresAt = claims.ExpiresAt
-				a.LastRefreshedAt = &now
-				a.UpdatedAt = now
-				a.Version++
-				_ = s.db.Save(&a).Error
+				applyRefreshedToken(&a, tok)
+				_ = s.persistTokenFields(a)
 
 				mu.Lock()
 				refreshed++
@@ -1502,7 +1685,7 @@ func (s *Service) SyncAsync(targets []database.UpstreamAccount, legacyAlias bool
 }
 
 func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) error {
-	lock := s.accountLock(acc.ID)
+	lock := s.identityLock(acc.Email, acc.ID)
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -1511,6 +1694,35 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 	ts := now.Unix()
 	meta := parseMeta(acc.MetadataJSON)
 	meta.LastRemoteAttemptAt = &ts
+
+	// Field-level updates only: cooldown/inflight/daily columns are owned
+	// by image leases and must survive a sync from a stale snapshot.
+	persist := func(updates map[string]any) error {
+		updates["metadata_json"] = acc.MetadataJSON
+		updates["updated_at"] = now
+		return s.db.Model(&database.UpstreamAccount{}).Where("id = ?", acc.ID).Updates(updates).Error
+	}
+	// limited folds into the image cooldown track (quota reset when known,
+	// else 15m), preserving any longer existing cooldown.
+	limitedCooldown := func(updates map[string]any, resetAt *int64) {
+		until := now.Add(15 * time.Minute).Unix()
+		if resetAt != nil && *resetAt > until {
+			until = *resetAt
+		}
+		var cur database.UpstreamAccount
+		if err := s.db.Select("image_cooldown_until", "image_cooldown_streak").
+			First(&cur, acc.ID).Error; err == nil {
+			if cur.ImageCooldownUntil > until {
+				until = cur.ImageCooldownUntil
+			}
+			if cur.ImageCooldownUntil <= now.Unix() {
+				updates["image_cooldown_streak"] = cur.ImageCooldownStreak + 1
+			}
+		}
+		updates["image_cooldown_until"] = until
+		updates["cooldown_reason"] = "image_quota"
+		updates["rate_limited_until"] = nil
+	}
 
 	if ops == nil {
 		claims := oauth.ParseJWTClaims(acc.AccessToken)
@@ -1524,7 +1736,10 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 		acc.LastSyncedAt = &now
 		acc.MetadataJSON = marshalMeta(meta)
 		acc.UpdatedAt = now
-		return s.db.Save(acc).Error
+		return persist(map[string]any{
+			"email": acc.Email, "plan_type": acc.PlanType,
+			"token_expires_at": acc.TokenExpiresAt, "last_synced_at": acc.LastSyncedAt,
+		})
 	}
 
 	proxyURL := s.resolveAccountProxy(*acc)
@@ -1533,13 +1748,24 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 		cleanError := cleanErrorDisplay(outcome.Error)
 		acc.LastError = cleanError
 		acc.StatusReason = cleanError
-		if outcome.Status != "" {
-			acc.Status = outcome.Status
-		}
 		meta.LastRemoteCheckRes = "failed"
 		acc.MetadataJSON = marshalMeta(meta)
 		acc.UpdatedAt = now
-		_ = s.db.Save(acc).Error
+		updates := map[string]any{
+			"last_error": cleanError, "status_reason": cleanError,
+		}
+		switch outcome.Status {
+		case "limited", "限流":
+			acc.Status = "active"
+			updates["status"] = "active"
+			limitedCooldown(updates, outcome.QuotaResetAt)
+		case "":
+			// keep stored status
+		default:
+			acc.Status = outcome.Status
+			updates["status"] = outcome.Status
+		}
+		_ = persist(updates)
 		return errors.New(cleanError)
 	}
 	if outcome.Email != "" {
@@ -1559,17 +1785,29 @@ func (s *Service) syncOne(ctx context.Context, acc *database.UpstreamAccount) er
 	meta.QuotaUnlimited = outcome.QuotaUnlimited
 	meta.QuotaResetAt = outcome.QuotaResetAt
 	meta.LastRemoteCheckRes = "ok"
-	if outcome.Status != "" {
-		acc.Status = outcome.Status
-	} else {
-		acc.Status = "active"
-	}
 	acc.LastError = ""
 	acc.StatusReason = ""
 	acc.LastSyncedAt = &now
 	acc.MetadataJSON = marshalMeta(meta)
 	acc.UpdatedAt = now
-	return s.db.Save(acc).Error
+	updates := map[string]any{
+		"email": acc.Email, "account_uid": acc.AccountUID,
+		"workspace_id": acc.WorkspaceID, "plan_type": acc.PlanType,
+		"last_error": "", "status_reason": "", "last_synced_at": acc.LastSyncedAt,
+	}
+	switch outcome.Status {
+	case "limited", "限流":
+		acc.Status = "active"
+		updates["status"] = "active"
+		limitedCooldown(updates, outcome.QuotaResetAt)
+	case "":
+		acc.Status = "active"
+		updates["status"] = "active"
+	default:
+		acc.Status = outcome.Status
+		updates["status"] = outcome.Status
+	}
+	return persist(updates)
 }
 
 func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action string, admissionErrors ...MutationError) (string, []string) {
@@ -1602,7 +1840,7 @@ func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action s
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				lock := s.accountLock(a.ID)
+				lock := s.identityLock(a.Email, a.ID)
 				lock.Lock()
 				defer lock.Unlock()
 
@@ -1648,7 +1886,7 @@ func (s *Service) ManageMemoryAsync(targets []database.UpstreamAccount, action s
 				}
 				a.UpdatedAt = now
 				a.Version++
-				_ = s.db.Save(&a).Error
+				_ = s.savePreservingCooldown(&a)
 
 				mu.Lock()
 				if out.Error != "" {
@@ -1797,7 +2035,7 @@ func (s *Service) UpdateSingle(idStr, accessToken, refreshToken string, planType
 	acc.MetadataJSON = marshalMeta(meta)
 	acc.UpdatedAt = time.Now().UTC()
 	acc.Version++
-	if err := s.db.Save(&acc).Error; err != nil {
+	if err := s.savePreservingCooldown(&acc); err != nil {
 		return AccountRow{}, err
 	}
 	return s.ProjectRow(acc, s.groupNameMap(), s.proxyGroupNameMap()), nil
@@ -2042,17 +2280,28 @@ func (s *Service) ResolveProxyForAccount(acc database.UpstreamAccount) string {
 	return s.resolveAccountProxy(acc)
 }
 
-// SelectAccount selects an eligible upstream account from the pool, optionally excluding failed IDs.
+// SelectAccount selects an eligible upstream account from the pool,
+// optionally excluding failed IDs. Image selection goes through the
+// dual-track lease (AcquireImageAccount) and must be settled with
+// ReleaseImageSlot; new image callers should use the lease directly so
+// they can report cooldown outcomes. Non-image (chat) selection is not
+// blocked by image/upload cooldowns.
 func (s *Service) SelectAccount(forImage bool, excludeIDs map[uint64]struct{}) (database.UpstreamAccount, error) {
+	if forImage {
+		lease, err := s.AcquireImageAccount(ImageSelectFilter{Excluded: excludeIDs})
+		if err != nil {
+			return database.UpstreamAccount{}, err
+		}
+		s.poolMu.Lock()
+		s.legacyLeases[lease.Account.ID] = append(s.legacyLeases[lease.Account.ID], lease)
+		s.poolMu.Unlock()
+		return lease.Account, nil
+	}
 	var all []database.UpstreamAccount
 	if err := s.db.Where("enabled = ?", true).Order("id asc").Find(&all).Error; err != nil {
 		return database.UpstreamAccount{}, err
 	}
 	now := time.Now().UTC()
-	maxConc := s.settingsSvc.Get().ImageAccountConcurrency
-	if maxConc < 1 {
-		maxConc = 1
-	}
 
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
@@ -2076,9 +2325,6 @@ func (s *Service) SelectAccount(forImage bool, excludeIDs map[uint64]struct{}) (
 		if a.TokenExpiresAt != nil && a.TokenExpiresAt.Before(now) {
 			continue
 		}
-		if forImage && s.imageInflight[a.ID] >= maxConc {
-			continue
-		}
 		eligible = append(eligible, a)
 	}
 	if len(eligible) == 0 {
@@ -2086,21 +2332,31 @@ func (s *Service) SelectAccount(forImage bool, excludeIDs map[uint64]struct{}) (
 	}
 	idx := s.rrCursor % len(eligible)
 	s.rrCursor++
-	chosen := eligible[idx]
-	if forImage {
-		s.imageInflight[chosen.ID]++
-	}
-	return chosen, nil
+	return eligible[idx], nil
 }
 
+// ReleaseImageSlot settles a lease taken via SelectAccount(true) as
+// release-only. Leases taken via AcquireImageAccount must use
+// FinishImageLease; unknown slots are ignored rather than corrupting
+// another caller's inflight count.
 func (s *Service) ReleaseImageSlot(accountID uint64) {
 	s.poolMu.Lock()
-	if s.imageInflight[accountID] > 0 {
-		s.imageInflight[accountID]--
+	leases := s.legacyLeases[accountID]
+	var lease *ImageLease
+	if len(leases) > 0 {
+		lease = leases[0]
+		s.legacyLeases[accountID] = leases[1:]
 	}
 	s.poolMu.Unlock()
+	if lease != nil {
+		s.FinishImageLease(lease, LeaseReleaseOnly, LeaseFinishOptions{})
+	}
 }
 
+// RecordOutcome records a non-lease outcome (chat/editable paths).
+// rateLimited now benches the image track for 15m instead of marking the
+// account limited; success never clears an active cooldown (only a probe
+// lease may).
 func (s *Service) RecordOutcome(accountID uint64, success bool, rateLimited bool, authInvalid bool, errMsg string) {
 	now := time.Now().UTC()
 	cleanError := cleanErrorDisplay(errMsg)
@@ -2110,18 +2366,35 @@ func (s *Service) RecordOutcome(accountID uint64, success bool, rateLimited bool
 	}
 	if success {
 		updates["success_count"] = gorm.Expr("success_count + 1")
-		updates["status"] = "active"
-		updates["last_error"] = ""
-		updates["status_reason"] = ""
-		updates["rate_limited_until"] = nil
+		var cur database.UpstreamAccount
+		if err := s.db.Select("status").First(&cur, accountID).Error; err == nil &&
+			cur.Status != "abnormal" && cur.Status != "disabled" {
+			updates["status"] = "active"
+			updates["last_error"] = ""
+			updates["status_reason"] = ""
+			updates["rate_limited_until"] = nil
+		}
 	} else {
 		updates["error_count"] = gorm.Expr("error_count + 1")
 		updates["last_error"] = cleanError
 		if rateLimited {
-			until := now.Add(15 * time.Minute)
-			updates["status"] = "limited"
-			updates["rate_limited_until"] = until
+			var cur database.UpstreamAccount
+			_ = s.db.Select("image_cooldown_until", "image_cooldown_streak", "status").
+				First(&cur, accountID).Error
+			until := now.Add(15 * time.Minute).Unix()
+			if cur.ImageCooldownUntil > until {
+				until = cur.ImageCooldownUntil
+			}
+			if cur.ImageCooldownUntil <= now.Unix() {
+				updates["image_cooldown_streak"] = cur.ImageCooldownStreak + 1
+			}
+			updates["image_cooldown_until"] = until
+			updates["cooldown_reason"] = firstNonEmpty(cleanError, "image_frequency")
+			updates["rate_limited_until"] = nil
 			updates["status_reason"] = cleanError
+			if cur.Status == "limited" || cur.Status == "限流" {
+				updates["status"] = "active"
+			}
 		} else if authInvalid {
 			updates["status"] = "abnormal"
 			updates["status_reason"] = cleanError
@@ -2199,11 +2472,19 @@ func (s *Service) CleanupAccounts(dryRun bool, removeInvalid, removeRateLimited 
 	pgs := s.proxyGroupNameMap()
 
 	var invalidIDs, limitedIDs []uint64
+	nowUnix := time.Now().Unix()
 	for _, a := range all {
 		row := s.ProjectRow(a, groups, pgs)
 		if rmInvalid && row.StatusCategory == "abnormal" {
 			invalidIDs = append(invalidIDs, a.ID)
 		} else if rmLimited && row.StatusCategory == "limited" {
+			// Dual-track cooldown accounts recover on their own and are
+			// never auto-removed for being limited. Only a legacy
+			// rate-limited marker without cooldown columns (pre-migration
+			// rows) remains removable under the old semantics.
+			if a.ImageCooldownUntil > nowUnix || a.UploadCooldownUntil > nowUnix {
+				continue
+			}
 			limitedIDs = append(limitedIDs, a.ID)
 		}
 	}

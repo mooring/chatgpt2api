@@ -27,6 +27,8 @@
       />
     </div>
 
+    <AccountCooldownText :item="item" />
+
     <div class="flex flex-wrap items-center gap-2">
       <MetaChip tone="info">
         {{ accountSourceText(item) }}
@@ -59,6 +61,8 @@
       @sync-account="emit('sync-account', item)"
       @refresh-access-token="emit('refresh-access-token', item)"
       @memory-action="emit('memory-action', item, $event)"
+      @clear-cooldown="emit('clear-cooldown', item)"
+      @clear-conversations="emit('clear-conversations', item)"
       @remove="emit('remove', item)"
     />
   </article>
@@ -69,6 +73,7 @@ import { Checkbox, KeyValueList, MetaChip, StatusDetailPill } from 'nanocat-ui'
 
 import AccountActionButtons from '@/components/ai/AccountActionButtons.vue'
 import type { Account, AccountMemoryAction } from '@/api/accounts'
+import AccountCooldownText from './AccountCooldownText.vue'
 import AccountCredentialStatus from './AccountCredentialStatus.vue'
 import AccountMemoryStatus from './AccountMemoryStatus.vue'
 import {
@@ -105,6 +110,8 @@ const emit = defineEmits<{
   (e: 'sync-account', item: Account): void
   (e: 'refresh-access-token', item: Account): void
   (e: 'memory-action', item: Account, action: AccountMemoryAction): void
+  (e: 'clear-cooldown', item: Account): void
+  (e: 'clear-conversations', item: Account): void
   (e: 'remove', item: Account): void
 }>()
 </script>

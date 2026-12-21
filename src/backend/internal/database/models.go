@@ -45,36 +45,52 @@ type UpstreamAccount struct {
 	MemoryClearMessage     string `gorm:"type:text"`
 	MemoryClearAttemptedAt *time.Time
 	MemoryClearSucceededAt *time.Time
-	QuotaJSON              string     `gorm:"type:longtext"`
-	MetadataJSON           string     `gorm:"type:longtext"`
-	Remark                 string     `gorm:"type:text"`
-	SuccessCount           int64      `gorm:"not null;default:0"`
-	ErrorCount             int64      `gorm:"not null;default:0"`
-	LastUsedAt             *time.Time `gorm:"index"`
-	LastSyncedAt           *time.Time
-	LastRefreshedAt        *time.Time
-	LastError              string    `gorm:"type:text"`
-	Version                int64     `gorm:"not null;default:1"`
-	CreatedAt              time.Time `gorm:"not null;index"`
-	UpdatedAt              time.Time `gorm:"not null"`
+	QuotaJSON              string `gorm:"type:longtext"`
+	MetadataJSON           string `gorm:"type:longtext"`
+	Remark                 string `gorm:"type:text"`
+	SuccessCount           int64  `gorm:"not null;default:0"`
+	ErrorCount             int64  `gorm:"not null;default:0"`
+	// Dual-track dynamic image cooldown (upstream 1815651 port). Inflight
+	// counters are lease counts persisted so selection is a CAS update;
+	// cooldown deadlines are unix seconds (0 = not cooling). A non-zero
+	// deadline in the past marks the account as awaiting a single-concurrency
+	// probe. DailyImageDate is an Asia/Shanghai calendar date (YYYY-MM-DD).
+	ImageInflight        int        `gorm:"not null;default:0"`
+	UploadInflight       int        `gorm:"not null;default:0"`
+	ImageCooldownUntil   int64      `gorm:"not null;default:0;index"`
+	UploadCooldownUntil  int64      `gorm:"not null;default:0;index"`
+	CooldownReason       string     `gorm:"type:varchar(128)"`
+	ImageCooldownStreak  int        `gorm:"not null;default:0"`
+	UploadCooldownStreak int        `gorm:"not null;default:0"`
+	DailyImageDate       string     `gorm:"type:varchar(10)"`
+	DailyImageCount      int        `gorm:"not null;default:0"`
+	LastUsedAt           *time.Time `gorm:"index"`
+	LastSyncedAt         *time.Time
+	LastRefreshedAt      *time.Time
+	LastError            string    `gorm:"type:text"`
+	Version              int64     `gorm:"not null;default:1"`
+	CreatedAt            time.Time `gorm:"not null;index"`
+	UpdatedAt            time.Time `gorm:"not null"`
 }
 
 func (UpstreamAccount) TableName() string { return "upstream_accounts" }
 
 // UserKey stores local caller bearer credentials and control-panel capabilities.
 type UserKey struct {
-	ID               string     `gorm:"primaryKey;type:varchar(64)"`
-	Name             string     `gorm:"type:varchar(128);not null"`
-	KeyValue         string     `gorm:"type:varchar(256);not null;uniqueIndex"`
-	KeyHash          string     `gorm:"type:varchar(64);not null;uniqueIndex"`
-	Enabled          bool       `gorm:"not null;default:true;index"`
-	CapabilitiesJSON string     `gorm:"type:text;not null"` // JSON array e.g. ["studio"] or ["admin_console","studio"]
-	Remark           string     `gorm:"type:text"`
-	AllowedGroupIDs  string     `gorm:"type:text"` // JSON array of allowed account group IDs
-	RateLimitRPM     int        `gorm:"not null;default:0"`
-	LastUsedAt       *time.Time `gorm:"index"`
-	CreatedAt        time.Time  `gorm:"not null"`
-	UpdatedAt        time.Time  `gorm:"not null"`
+	ID                string     `gorm:"primaryKey;type:varchar(64)"`
+	Name              string     `gorm:"type:varchar(128);not null"`
+	KeyValue          string     `gorm:"type:varchar(256);not null;uniqueIndex"`
+	KeyHash           string     `gorm:"type:varchar(64);not null;uniqueIndex"`
+	Enabled           bool       `gorm:"not null;default:true;index"`
+	CapabilitiesJSON  string     `gorm:"type:text;not null"` // JSON array e.g. ["studio"] or ["admin_console","studio"]
+	Remark            string     `gorm:"type:text"`
+	AllowedGroupIDs   string     `gorm:"type:text"` // JSON array of allowed account group IDs
+	AllowedPlansJSON  string     `gorm:"type:text"` // JSON array of allowed plan types; empty = unrestricted
+	AllowedRoutesJSON string     `gorm:"type:text"` // JSON array of allowed routes (web|codex); empty = unrestricted
+	RateLimitRPM      int        `gorm:"not null;default:0"`
+	LastUsedAt        *time.Time `gorm:"index"`
+	CreatedAt         time.Time  `gorm:"not null"`
+	UpdatedAt         time.Time  `gorm:"not null"`
 }
 
 func (UserKey) TableName() string { return "user_keys" }

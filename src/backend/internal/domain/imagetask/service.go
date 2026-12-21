@@ -16,6 +16,7 @@ import (
 	"chatgpt2api/internal/domain/catalog"
 	"chatgpt2api/internal/domain/imagestorage"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/domain/upload"
 	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/media"
 	"chatgpt2api/internal/protocol/filter"
@@ -87,8 +88,17 @@ type ImageTaskRow struct {
 	FrameCount      int              `json:"-"`
 	FrameDurationMs int              `json:"-"`
 	ReferenceImgs   [][]byte         `json:"-"`
-	AccountID       uint64           `json:"-"`
-	ConversationID  string           `json:"-"`
+	// ReferenceImgRefs parallels ReferenceImgs with /api/uploads/<name>
+	// URLs ("" when the source was not an upload); persistence stores
+	// these refs instead of base64 bytes.
+	ReferenceImgRefs []string `json:"-"`
+	// Key authorization snapshot (in-memory only; restart interrupts
+	// queued tasks, so it needs no persistence).
+	AllowedPlans    []string `json:"-"`
+	AllowedRoutes   []string `json:"-"`
+	AllowedGroupIDs []string `json:"-"`
+	AccountID       uint64   `json:"-"`
+	ConversationID  string   `json:"-"`
 	startedAt       time.Time
 }
 
@@ -107,6 +117,14 @@ type GenerateRequest struct {
 	FrameDurationMs int
 	Stream          bool
 	ReferenceImgs   [][]byte
+	// ReferenceImgRefs parallels ReferenceImgs (see ImageTaskRow).
+	ReferenceImgRefs []string
+	// AllowedPlans/AllowedRoutes/AllowedGroupIDs carry the caller key's
+	// image-account authorization; empty means unrestricted (admin /
+	// legacy keys). generateOneSlot passes them into selection.
+	AllowedPlans    []string
+	AllowedRoutes   []string
+	AllowedGroupIDs []string
 }
 
 type SyncGenerateResult struct {
@@ -130,6 +148,7 @@ type Service struct {
 	storageSvc       *imagestorage.Service
 	filterSvc        *filter.Service
 	upstream         *chatgpt.Client
+	uploadStore      uploadStore
 	acquireProxySlot func(string) func()
 
 	mu    sync.RWMutex
@@ -161,6 +180,19 @@ func NewService(
 	}
 	s.loadFromDatabase()
 	return s
+}
+
+// uploadStore is the reference-upload seam (upload.Service): raw reference
+// bytes persist as content-addressed uploads, refs resolve back to bytes.
+type uploadStore interface {
+	SaveRef(ownerID string, data []byte) (string, error)
+	Read(ownerID string, isAdmin bool, name string) ([]byte, string, error)
+}
+
+func (s *Service) SetUploadStore(store uploadStore) {
+	s.mu.Lock()
+	s.uploadStore = store
+	s.mu.Unlock()
 }
 
 func (s *Service) SetProxySlotAcquirer(fn func(string) func()) {
@@ -264,6 +296,14 @@ func taskRowFromRow(row imagedb.ImageTask) *ImageTaskRow {
 		var list []string
 		if json.Unmarshal([]byte(row.ReferenceImgsJSON), &list) == nil {
 			for _, item := range list {
+				if name, ok := upload.NameFromURL(item); ok {
+					// Current format: upload URL ref; bytes resolve
+					// lazily via resolveReferenceImgs.
+					_ = name
+					t.ReferenceImgRefs = append(t.ReferenceImgRefs, upload.URLForName(name))
+					continue
+				}
+				// Legacy format: base64-encoded reference bytes.
 				if raw, err := base64.StdEncoding.DecodeString(item); err == nil {
 					t.ReferenceImgs = append(t.ReferenceImgs, raw)
 				}
@@ -277,7 +317,12 @@ func taskRowFromRow(row imagedb.ImageTask) *ImageTaskRow {
 }
 
 // taskRowToRow maps the in-memory projection onto its persisted row shape.
-func taskRowToRow(t *ImageTaskRow) imagedb.ImageTask {
+// Reference images persist as /api/uploads/<name> refs, never base64: refs
+// already known are stored as-is, raw bytes without a ref are saved to the
+// upload store under the task owner first. Base64 remains only as a
+// fallback for bytes the upload store rejects (oversize / unsupported
+// type) or when no store is wired (tests).
+func (s *Service) taskRowToRow(t *ImageTaskRow) imagedb.ImageTask {
 	resultsJSON := "[]"
 	if raw, err := json.Marshal(t.Results); err == nil {
 		resultsJSON = string(raw)
@@ -287,11 +332,7 @@ func taskRowToRow(t *ImageTaskRow) imagedb.ImageTask {
 		actionsJSON = string(raw)
 	}
 	refJSON := "[]"
-	if len(t.ReferenceImgs) > 0 {
-		list := make([]string, 0, len(t.ReferenceImgs))
-		for _, ref := range t.ReferenceImgs {
-			list = append(list, base64.StdEncoding.EncodeToString(ref))
-		}
+	if list := s.referenceRefsForPersist(t); len(list) > 0 {
 		if raw, err := json.Marshal(list); err == nil {
 			refJSON = string(raw)
 		}
@@ -329,13 +370,91 @@ func taskRowToRow(t *ImageTaskRow) imagedb.ImageTask {
 	}
 }
 
+// referenceRefsForPersist returns the persisted reference list for a task
+// and backfills t.ReferenceImgRefs with any refs created from raw bytes.
+// Callers hold s.mu (saveRowLocked) or own the row.
+func (s *Service) referenceRefsForPersist(t *ImageTaskRow) []string {
+	count := len(t.ReferenceImgs)
+	if len(t.ReferenceImgRefs) > count {
+		count = len(t.ReferenceImgRefs)
+	}
+	if count == 0 {
+		return nil
+	}
+	if len(t.ReferenceImgRefs) < count {
+		t.ReferenceImgRefs = append(t.ReferenceImgRefs, make([]string, count-len(t.ReferenceImgRefs))...)
+	}
+	list := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		if ref := strings.TrimSpace(t.ReferenceImgRefs[i]); ref != "" {
+			if name, ok := upload.NameFromURL(ref); ok {
+				ref = upload.URLForName(name)
+				t.ReferenceImgRefs[i] = ref
+			}
+			list = append(list, ref)
+			continue
+		}
+		if i >= len(t.ReferenceImgs) || len(t.ReferenceImgs[i]) == 0 {
+			continue
+		}
+		if s.uploadStore != nil && strings.TrimSpace(t.OwnerID) != "" {
+			if ref, err := s.uploadStore.SaveRef(t.OwnerID, t.ReferenceImgs[i]); err == nil {
+				t.ReferenceImgRefs[i] = ref
+				list = append(list, ref)
+				continue
+			}
+		}
+		list = append(list, base64.StdEncoding.EncodeToString(t.ReferenceImgs[i]))
+	}
+	return list
+}
+
+// resolveReferenceImgs fills ReferenceImgs bytes from upload refs that have
+// no bytes yet (e.g. a task restored from persistence, or a request that
+// carried only /api/uploads/ URLs). Cross-owner refs fail; the builtin
+// admin owner may read any upload.
+func (s *Service) resolveReferenceImgs(req *GenerateRequest) error {
+	if len(req.ReferenceImgRefs) == 0 {
+		return nil
+	}
+	if len(req.ReferenceImgs) < len(req.ReferenceImgRefs) {
+		req.ReferenceImgs = append(req.ReferenceImgs, make([][]byte, len(req.ReferenceImgRefs)-len(req.ReferenceImgs))...)
+	}
+	for i, ref := range req.ReferenceImgRefs {
+		if strings.TrimSpace(ref) == "" || len(req.ReferenceImgs[i]) > 0 {
+			continue
+		}
+		name, ok := upload.NameFromURL(ref)
+		if !ok {
+			return fmt.Errorf("%w: invalid reference image ref %q", ErrInvalid, ref)
+		}
+		if s.uploadStore == nil {
+			return fmt.Errorf("%w: upload storage unavailable for reference image", ErrInvalid)
+		}
+		data, _, err := s.uploadStore.Read(req.OwnerID, req.OwnerID == "admin", name)
+		if err != nil {
+			return fmt.Errorf("read reference upload: %w", err)
+		}
+		req.ReferenceImgs[i] = data
+	}
+	// Drop empty slots left by ref-less placeholders.
+	imgs := req.ReferenceImgs[:0]
+	for _, img := range req.ReferenceImgs {
+		if len(img) > 0 {
+			imgs = append(imgs, img)
+		}
+	}
+	req.ReferenceImgs = imgs
+	return nil
+}
+
 // saveRowLocked upserts one task row and prunes persisted history to the 500
 // most recent tasks. Callers must hold s.mu.
 func (s *Service) saveRowLocked(t *ImageTaskRow) {
 	if s.imageDB == nil {
 		return
 	}
-	row := taskRowToRow(t)
+	row := s.taskRowToRow(t)
 	if err := s.imageDB.GORM.Save(&row).Error; err != nil {
 		return
 	}
@@ -388,27 +507,31 @@ func (s *Service) Submit(req GenerateRequest) (ImageTaskRow, error) {
 	}
 	now := time.Now().UTC()
 	row := &ImageTaskRow{
-		ID:              req.ClientTaskID,
-		Status:          "queued",
-		Terminal:        false,
-		Mode:            req.Mode,
-		Model:           req.Model,
-		Size:            req.Size,
-		Quality:         req.Quality,
-		StageCode:       "queued",
-		StageLabel:      "排队中",
-		CreatedAt:       now.Format(time.RFC3339),
-		UpdatedAt:       now.Format(time.RFC3339),
-		RequestedCount:  req.N,
-		PendingCount:    req.N,
-		Results:         []ImageTaskAsset{},
-		OwnerID:         req.OwnerID,
-		Prompt:          req.Prompt,
-		OutputFormat:    req.OutputFormat,
-		FrameCount:      req.FrameCount,
-		FrameDurationMs: req.FrameDurationMs,
-		ReferenceImgs:   req.ReferenceImgs,
-		startedAt:       now,
+		ID:               req.ClientTaskID,
+		Status:           "queued",
+		Terminal:         false,
+		Mode:             req.Mode,
+		Model:            req.Model,
+		Size:             req.Size,
+		Quality:          req.Quality,
+		StageCode:        "queued",
+		StageLabel:       "排队中",
+		CreatedAt:        now.Format(time.RFC3339),
+		UpdatedAt:        now.Format(time.RFC3339),
+		RequestedCount:   req.N,
+		PendingCount:     req.N,
+		Results:          []ImageTaskAsset{},
+		OwnerID:          req.OwnerID,
+		Prompt:           req.Prompt,
+		OutputFormat:     req.OutputFormat,
+		FrameCount:       req.FrameCount,
+		FrameDurationMs:  req.FrameDurationMs,
+		ReferenceImgs:    req.ReferenceImgs,
+		ReferenceImgRefs: req.ReferenceImgRefs,
+		AllowedPlans:     req.AllowedPlans,
+		AllowedRoutes:    req.AllowedRoutes,
+		AllowedGroupIDs:  req.AllowedGroupIDs,
+		startedAt:        now,
 	}
 	select {
 	case s.queue <- row.ID:
@@ -615,19 +738,23 @@ func (s *Service) runTask(id string) {
 	t.StageLabel = "正在生成图像"
 	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	req := GenerateRequest{
-		ClientTaskID:    t.ID,
-		OwnerID:         t.OwnerID,
-		Mode:            t.Mode,
-		Prompt:          t.Prompt,
-		Model:           t.Model,
-		N:               t.RequestedCount,
-		Size:            t.Size,
-		Quality:         t.Quality,
-		OutputFormat:    t.OutputFormat,
-		FrameCount:      t.FrameCount,
-		FrameDurationMs: t.FrameDurationMs,
-		ReferenceImgs:   t.ReferenceImgs,
-		ResponseFormat:  "url",
+		ClientTaskID:     t.ID,
+		OwnerID:          t.OwnerID,
+		Mode:             t.Mode,
+		Prompt:           t.Prompt,
+		Model:            t.Model,
+		N:                t.RequestedCount,
+		Size:             t.Size,
+		Quality:          t.Quality,
+		OutputFormat:     t.OutputFormat,
+		FrameCount:       t.FrameCount,
+		FrameDurationMs:  t.FrameDurationMs,
+		ReferenceImgs:    t.ReferenceImgs,
+		ReferenceImgRefs: t.ReferenceImgRefs,
+		AllowedPlans:     t.AllowedPlans,
+		AllowedRoutes:    t.AllowedRoutes,
+		AllowedGroupIDs:  t.AllowedGroupIDs,
+		ResponseFormat:   "url",
 	}
 	s.saveRowLocked(t)
 	s.mu.Unlock()
@@ -656,6 +783,10 @@ func (s *Service) runTask(id string) {
 		t.StageLabel = "生成失败"
 		t.FailedCount = t.RequestedCount
 		t.ErrorCode = "image_generation_failed"
+		var noAcc *account.NoImageAccountError
+		if errors.As(err, &noAcc) && noAcc.Code != "" {
+			t.ErrorCode = noAcc.Code
+		}
 		t.PublicError = err.Error()
 		if res.TimedOutPoll && res.ConversationID != "" {
 			t.ErrorCode = "poll_timeout"
@@ -735,6 +866,9 @@ func composeImagePrompt(req GenerateRequest) string {
 
 // GenerateSync executes image generation/editing (Web, Codex, GIF, or static SVG) with full reference upload, polling, and account failover.
 func (s *Service) GenerateSync(ctx context.Context, req GenerateRequest) (SyncGenerateResult, error) {
+	if err := s.resolveReferenceImgs(&req); err != nil {
+		return SyncGenerateResult{}, err
+	}
 	if err := s.filterSvc.CheckPrompt(ctx, req.Prompt); err != nil {
 		return SyncGenerateResult{}, err
 	}
@@ -830,6 +964,70 @@ func (s *Service) GenerateSync(ctx context.Context, req GenerateRequest) (SyncGe
 	return merged, nil
 }
 
+// recordAttemptFailure settles the lease for one failed generation
+// attempt and decides the next step:
+//
+//   - PrepareRejected: fatal — the request body was rejected, switching
+//     accounts cannot help; the returned error carries an explicit message.
+//   - AuthInvalid with allowRefreshRetry: refresh the Access Token inline
+//     (RefreshAfter401) under the same lease; on success retrySame=true
+//     with the refreshed account. A terminal refresh failure marks the
+//     account abnormal; a transient one records a generic failure.
+//   - Limit errors (429 / upload protection / quota / frequency text)
+//     cool the classified track — upload-phase failures always cool the
+//     upload track — and the caller fails over to the next account.
+//   - Anything else records a generic (probe-transient) failure.
+func (s *Service) recordAttemptFailure(ctx context.Context, lease *account.ImageLease, acc database.UpstreamAccount, err error, allowRefreshRetry bool, phase string) (retryAcc database.UpstreamAccount, retrySame bool, fatal error) {
+	finish := func(outcome account.LeaseOutcome, opts account.LeaseFinishOptions) {
+		s.accountSvc.FinishImageLease(lease, outcome, opts)
+	}
+	var upErr *chatgpt.UpstreamError
+	if !errors.As(err, &upErr) {
+		finish(account.LeaseFail, account.LeaseFinishOptions{Error: err.Error(), Transient: true})
+		return acc, false, nil
+	}
+	if upErr.PrepareRejected {
+		finish(account.LeaseFail, account.LeaseFinishOptions{Error: upErr.Message})
+		return acc, false, fmt.Errorf("上游拒绝了本次生图请求（prepare 校验未通过）：%s；请调整提示词或参考图后重试", upErr.Message)
+	}
+	if upErr.AuthInvalid && allowRefreshRetry {
+		refreshed, authFailed, refreshErr := s.accountSvc.RefreshAfter401(ctx, acc)
+		if refreshErr == nil {
+			return refreshed, true, nil
+		}
+		if authFailed {
+			finish(account.LeaseFail, account.LeaseFinishOptions{Error: upErr.Message, AuthInvalid: true})
+		} else {
+			finish(account.LeaseFail, account.LeaseFinishOptions{
+				Error: fmt.Sprintf("401 后刷新 Access Token 失败：%v", refreshErr), Transient: true,
+			})
+		}
+		return acc, false, nil
+	}
+	if upErr.AuthInvalid {
+		finish(account.LeaseFail, account.LeaseFinishOptions{Error: upErr.Message, AuthInvalid: true})
+		return acc, false, nil
+	}
+	class := ClassifyUpstreamLimitError(upErr.StatusCode, upErr.Code, upErr.Message, upErr.RetryAfterSecs, time.Now())
+	if class.Track != "" {
+		outcome := account.LeaseImageCooldown
+		if class.Track == "upload" || phase == "upload" {
+			// Upload-phase limits bench only the upload track.
+			outcome = account.LeaseUploadCooldown
+			if class.Track != "upload" {
+				class.LadderMins = uploadLadderMins
+			}
+		}
+		finish(outcome, account.LeaseFinishOptions{
+			Reason: class.Reason, Error: upErr.Message,
+			CooldownSecs: class.RetryAfterSecs, LadderMins: class.LadderMins,
+		})
+		return acc, false, nil
+	}
+	finish(account.LeaseFail, account.LeaseFinishOptions{Error: upErr.Message, Transient: upErr.StatusCode >= 500})
+	return acc, false, nil
+}
+
 func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req GenerateRequest, finalPrompt string, isCodex bool, outFmt string, maxAttempts int) (SyncGenerateResult, error) {
 	cfg := s.settingsSvc.Get()
 	exclude := map[uint64]struct{}{}
@@ -839,218 +1037,265 @@ func (s *Service) generateOneSlot(ctx context.Context, slotNum int, req Generate
 	}
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		attStart := time.Now()
 		result.Attempts = attempt
 		if attempt > 1 {
 			result.Switched = true
 		}
-		acc, err := s.accountSvc.SelectAccount(true, exclude)
+		lease, err := s.accountSvc.AcquireImageAccount(account.ImageSelectFilter{
+			NeedUpload: !isCodex && len(req.ReferenceImgs) > 0,
+			Excluded:   exclude,
+			Plans:      req.AllowedPlans,
+			Routes:     req.AllowedRoutes,
+			GroupIDs:   req.AllowedGroupIDs,
+			DailyLimit: cfg.ImageAccountDailyLimit,
+		})
 		if err != nil {
 			if lastErr != nil {
+				var noAcc *account.NoImageAccountError
+				if errors.As(err, &noAcc) && noAcc.RetryAfterSecs > 0 {
+					return result, &account.NoImageAccountError{
+						Code: noAcc.Code, RetryAfterSecs: noAcc.RetryAfterSecs, Cause: lastErr,
+					}
+				}
 				return result, lastErr
 			}
 			return result, err
 		}
+		// Safety net against lease leaks on any return path; explicit
+		// finishes below settle first and FinishImageLease is idempotent.
+		defer s.accountSvc.FinishImageLease(lease, account.LeaseReleaseOnly, account.LeaseFinishOptions{})
+		acc := lease.Account
 		exclude[acc.ID] = struct{}{}
 		result.AccountID = acc.ID
 		result.AccountEmail = acc.Email
 
-		proxyURL := s.accountSvc.ResolveProxyForAccount(acc)
-		releaseProxy := s.acquireProxy(proxyURL)
-		attLog := AttemptDetail{
-			Slot:            slotNum,
-			Attempt:         attempt,
-			AccountEmail:    acc.Email,
-			SwitchedAccount: attempt > 1,
-			TimingsMs:       map[string]int{},
-		}
-
-		// Codex image path
-		if isCodex {
-			upStart := time.Now()
-			rawImgs, cErr := s.upstream.GenerateCodexImage(ctx, acc, proxyURL, finalPrompt, req.ReferenceImgs)
-			attLog.TimingsMs["upstream_ms"] = int(time.Since(upStart).Milliseconds())
-			releaseProxy()
-			s.accountSvc.ReleaseImageSlot(acc.ID)
-			if cErr != nil {
-				lastErr = cErr
+		// One account may be retried once after an inline 401 token refresh;
+		// that retry does not consume another account attempt.
+		refreshed := false
+		var fatalErr error
+		accountDone := false
+		for !accountDone {
+			attStart := time.Now()
+			proxyURL := s.accountSvc.ResolveProxyForAccount(acc)
+			releaseProxy := s.acquireProxy(proxyURL)
+			attLog := AttemptDetail{
+				Slot:            slotNum,
+				Attempt:         attempt,
+				AccountEmail:    acc.Email,
+				SwitchedAccount: attempt > 1,
+				TimingsMs:       map[string]int{},
+			}
+			failAttempt := func(attemptErr error, allowRefreshRetry bool, phase string) {
 				attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
 				attLog.DurationMs = time.Since(attStart).Milliseconds()
-				attLog.UpstreamError = cErr.Error()
-				attLog.PublicError = cErr.Error()
-				result.AttemptLogs = append(result.AttemptLogs, attLog)
+				attLog.UpstreamError = attemptErr.Error()
+				attLog.PublicError = attemptErr.Error()
 				var upErr *chatgpt.UpstreamError
-				if errors.As(cErr, &upErr) {
-					s.accountSvc.RecordOutcome(acc.ID, false, upErr.RateLimited, upErr.AuthInvalid, upErr.Message)
-				} else {
-					s.accountSvc.RecordOutcome(acc.ID, false, false, false, cErr.Error())
+				if errors.As(attemptErr, &upErr) {
+					attLog.StatusCode = upErr.StatusCode
+					attLog.ErrorCode = upErr.Code
 				}
+				retryAcc, retrySame, fatal := s.recordAttemptFailure(ctx, lease, acc, attemptErr, allowRefreshRetry, phase)
+				if fatal != nil {
+					attLog.PublicError = fatal.Error()
+					lastErr = fatal
+					fatalErr = fatal
+				} else {
+					lastErr = attemptErr
+				}
+				result.AttemptLogs = append(result.AttemptLogs, attLog)
+				if retrySame {
+					acc = retryAcc
+					refreshed = true
+					return
+				}
+				accountDone = true
+			}
+
+			// Codex image path
+			if isCodex {
+				upStart := time.Now()
+				rawImgs, cErr := s.upstream.GenerateCodexImage(ctx, acc, proxyURL, finalPrompt, req.ReferenceImgs)
+				attLog.TimingsMs["upstream_ms"] = int(time.Since(upStart).Milliseconds())
+				releaseProxy()
+				if cErr != nil {
+					failAttempt(cErr, !refreshed, "generate")
+					continue
+				}
+				dlStart := time.Now()
+				for _, raw := range rawImgs {
+					if asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt); aErr == nil {
+						result.Assets = append(result.Assets, asset)
+					}
+				}
+				attLog.TimingsMs["download_ms"] = int(time.Since(dlStart).Milliseconds())
+				attLog.Status, attLog.Outcome, attLog.ResultStatus = "success", "success", "success"
+				attLog.StatusCode = 200
+				attLog.DurationMs = time.Since(attStart).Milliseconds()
+				result.AttemptLogs = append(result.AttemptLogs, attLog)
+				result.TimingsMs = attLog.TimingsMs
+				s.accountSvc.FinishImageLease(lease, account.LeaseSuccess, account.LeaseFinishOptions{})
+				return result, nil
+			}
+
+			// Standard ChatGPT Web image generation/edit path
+			prepStart := time.Now()
+			var uploadedRefs []chatgpt.UploadedFile
+			var uploadErr error
+			for idx, refBytes := range req.ReferenceImgs {
+				up, uErr := s.upstream.UploadImage(ctx, acc, proxyURL, refBytes, fmt.Sprintf("ref_%d.png", idx+1))
+				if uErr != nil {
+					uploadErr = uErr
+					break
+				}
+				uploadedRefs = append(uploadedRefs, up)
+			}
+			attLog.TimingsMs["prepare_ms"] = int(time.Since(prepStart).Milliseconds())
+			if uploadErr != nil {
+				releaseProxy()
+				failAttempt(uploadErr, !refreshed, "upload")
 				continue
 			}
-			dlStart := time.Now()
-			for _, raw := range rawImgs {
-				if asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt); aErr == nil {
-					result.Assets = append(result.Assets, asset)
+
+			upStart := time.Now()
+			convRes, err := s.upstream.StreamConversation(ctx, acc, proxyURL, chatgpt.ConversationRequest{
+				Model:           req.Model,
+				Messages:        []chatgpt.ConversationMessage{{Role: "user", Content: finalPrompt}},
+				HistoryDisabled: true,
+				ImageMode:       true,
+				References:      uploadedRefs,
+			}, nil)
+			attLog.TimingsMs["upstream_ms"] = int(time.Since(upStart).Milliseconds())
+
+			if err != nil {
+				releaseProxy()
+				// Only retry the same account when no conversation was
+				// created yet; otherwise generation may already be running
+				// upstream and a retry could duplicate it.
+				failAttempt(err, !refreshed && convRes.ConversationID == "", "generate")
+				continue
+			}
+
+			result.ConversationID = convRes.ConversationID
+			attLog.ConversationID = convRes.ConversationID
+
+			fileIDs := convRes.ImageFileIDs
+			assistantText := convRes.Text
+
+			// If initial SSE ended without file IDs and we have a conversation ID, run conversation polling
+			if len(fileIDs) == 0 && convRes.ConversationID != "" {
+				pollStart := time.Now()
+				settle := time.Duration(0)
+				if cfg.ImageSettleEnabled {
+					settle = time.Duration(cfg.ImageSettleSecs*1000) * time.Millisecond
 				}
+				snap, pollErr := s.upstream.PollImageConversation(
+					ctx, acc, proxyURL, convRes.ConversationID,
+					time.Duration(cfg.ImagePollInitialWaitSecs*1000)*time.Millisecond,
+					time.Duration(cfg.ImagePollIntervalSecs*1000)*time.Millisecond,
+					time.Duration(cfg.ImagePollTimeoutSecs)*time.Second,
+					settle,
+				)
+				attLog.TimingsMs["resolve_ms"] = int(time.Since(pollStart).Milliseconds())
+				if len(snap.ImageFileIDs) > 0 {
+					fileIDs = snap.ImageFileIDs
+				} else if snap.AssistantText != "" {
+					assistantText = snap.AssistantText
+				} else if pollErr != nil {
+					releaseProxy()
+					result.TimedOutPoll = true
+					lastErr = pollErr
+					attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
+					attLog.ErrorCode = "poll_timeout"
+					attLog.PublicError = pollErr.Error()
+					attLog.DurationMs = time.Since(attStart).Milliseconds()
+					result.AttemptLogs = append(result.AttemptLogs, attLog)
+					accountDone = true
+					continue
+				}
+			}
+
+			releaseProxy()
+
+			if len(fileIDs) == 0 {
+				// No image: classify the assistant text. Policy refusal
+				// vetoes cooldown and returns as text_review; quota /
+				// frequency cools the image track and fails over;
+				// technical/unknown keeps the existing text_review path.
+				class := ClassifyAssistantNoImageText(assistantText, time.Now())
+				if class.Kind == LimitQuota || class.Kind == LimitFrequency {
+					s.accountSvc.FinishImageLease(lease, account.LeaseImageCooldown, account.LeaseFinishOptions{
+						Reason: class.Reason, Error: assistantText,
+						CooldownSecs: class.RetryAfterSecs, LadderMins: class.LadderMins,
+					})
+					lastErr = fmt.Errorf("上游未返回图片（%s）：%s", class.Reason, assistantText)
+					attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
+					attLog.StatusCode = 200
+					attLog.ErrorCode = class.Reason
+					attLog.UpstreamError = assistantText
+					attLog.PublicError = lastErr.Error()
+					attLog.DurationMs = time.Since(attStart).Milliseconds()
+					result.AttemptLogs = append(result.AttemptLogs, attLog)
+					accountDone = true
+					continue
+				}
+				s.accountSvc.FinishImageLease(lease, account.LeaseSuccess, account.LeaseFinishOptions{NoDailyCount: true})
+				result.TextReview = assistantText
+				attLog.Status, attLog.Outcome, attLog.ResultStatus = "text_review", "text_review", "success"
+				attLog.StatusCode = 200
+				attLog.DurationMs = time.Since(attStart).Milliseconds()
+				result.AttemptLogs = append(result.AttemptLogs, attLog)
+				result.TimingsMs = attLog.TimingsMs
+				return result, nil
+			}
+
+			dlStart := time.Now()
+			downloadErrors := make([]string, 0)
+			for _, fid := range fileIDs {
+				raw, _, dlErr := s.upstream.DownloadAsset(ctx, acc, proxyURL, fid)
+				if dlErr != nil {
+					downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s：%v", fid, dlErr))
+					continue
+				}
+				asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt)
+				if aErr != nil {
+					downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s 保存失败：%v", fid, aErr))
+					continue
+				}
+				result.Assets = append(result.Assets, asset)
 			}
 			attLog.TimingsMs["download_ms"] = int(time.Since(dlStart).Milliseconds())
-			attLog.Status, attLog.Outcome, attLog.ResultStatus = "success", "success", "success"
-			attLog.StatusCode = 200
-			attLog.DurationMs = time.Since(attStart).Milliseconds()
-			result.AttemptLogs = append(result.AttemptLogs, attLog)
-			result.TimingsMs = attLog.TimingsMs
-			s.accountSvc.RecordOutcome(acc.ID, true, false, false, "")
-			return result, nil
-		}
 
-		// Standard ChatGPT Web image generation/edit path
-		prepStart := time.Now()
-		var uploadedRefs []chatgpt.UploadedFile
-		var uploadErr error
-		for idx, refBytes := range req.ReferenceImgs {
-			up, uErr := s.upstream.UploadImage(ctx, acc, proxyURL, refBytes, fmt.Sprintf("ref_%d.png", idx+1))
-			if uErr != nil {
-				uploadErr = uErr
-				break
+			if cfg.ImageRemoveConversationAfterResult && convRes.ConversationID != "" {
+				_ = s.upstream.DeleteConversation(ctx, acc, proxyURL, convRes.ConversationID)
 			}
-			uploadedRefs = append(uploadedRefs, up)
-		}
-		attLog.TimingsMs["prepare_ms"] = int(time.Since(prepStart).Milliseconds())
-		if uploadErr != nil {
-			releaseProxy()
-			s.accountSvc.ReleaseImageSlot(acc.ID)
-			lastErr = uploadErr
-			attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
-			attLog.DurationMs = time.Since(attStart).Milliseconds()
-			attLog.UpstreamError = uploadErr.Error()
-			attLog.PublicError = uploadErr.Error()
-			result.AttemptLogs = append(result.AttemptLogs, attLog)
-			s.accountSvc.RecordOutcome(acc.ID, false, false, false, uploadErr.Error())
-			continue
-		}
 
-		upStart := time.Now()
-		convRes, err := s.upstream.StreamConversation(ctx, acc, proxyURL, chatgpt.ConversationRequest{
-			Model:           req.Model,
-			Messages:        []chatgpt.ConversationMessage{{Role: "user", Content: finalPrompt}},
-			HistoryDisabled: true,
-			ImageMode:       true,
-			References:      uploadedRefs,
-		}, nil)
-		attLog.TimingsMs["upstream_ms"] = int(time.Since(upStart).Milliseconds())
-
-		if err != nil {
-			releaseProxy()
-			s.accountSvc.ReleaseImageSlot(acc.ID)
-			lastErr = err
-			attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
-			attLog.DurationMs = time.Since(attStart).Milliseconds()
-			attLog.UpstreamError = err.Error()
-			attLog.PublicError = err.Error()
-			var upErr *chatgpt.UpstreamError
-			if errors.As(err, &upErr) {
-				attLog.StatusCode = upErr.StatusCode
-				attLog.ErrorCode = upErr.Code
-				s.accountSvc.RecordOutcome(acc.ID, false, upErr.RateLimited, upErr.AuthInvalid, upErr.Message)
-			} else {
-				s.accountSvc.RecordOutcome(acc.ID, false, false, false, err.Error())
-			}
-			result.AttemptLogs = append(result.AttemptLogs, attLog)
-			continue
-		}
-
-		result.ConversationID = convRes.ConversationID
-		attLog.ConversationID = convRes.ConversationID
-
-		fileIDs := convRes.ImageFileIDs
-		assistantText := convRes.Text
-
-		// If initial SSE ended without file IDs and we have a conversation ID, run conversation polling
-		if len(fileIDs) == 0 && convRes.ConversationID != "" {
-			pollStart := time.Now()
-			settle := time.Duration(0)
-			if cfg.ImageSettleEnabled {
-				settle = time.Duration(cfg.ImageSettleSecs*1000) * time.Millisecond
-			}
-			snap, pollErr := s.upstream.PollImageConversation(
-				ctx, acc, proxyURL, convRes.ConversationID,
-				time.Duration(cfg.ImagePollInitialWaitSecs*1000)*time.Millisecond,
-				time.Duration(cfg.ImagePollIntervalSecs*1000)*time.Millisecond,
-				time.Duration(cfg.ImagePollTimeoutSecs)*time.Second,
-				settle,
-			)
-			attLog.TimingsMs["resolve_ms"] = int(time.Since(pollStart).Milliseconds())
-			if len(snap.ImageFileIDs) > 0 {
-				fileIDs = snap.ImageFileIDs
-			} else if snap.AssistantText != "" {
-				assistantText = snap.AssistantText
-			} else if pollErr != nil {
-				releaseProxy()
-				s.accountSvc.ReleaseImageSlot(acc.ID)
-				result.TimedOutPoll = true
-				lastErr = pollErr
-				attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "failed"
-				attLog.ErrorCode = "poll_timeout"
-				attLog.PublicError = pollErr.Error()
+			if len(result.Assets) > 0 {
+				s.accountSvc.FinishImageLease(lease, account.LeaseSuccess, account.LeaseFinishOptions{})
+				attLog.Status, attLog.Outcome, attLog.ResultStatus = "success", "success", "success"
+				attLog.StatusCode = 200
 				attLog.DurationMs = time.Since(attStart).Milliseconds()
 				result.AttemptLogs = append(result.AttemptLogs, attLog)
-				continue
+				result.TimingsMs = attLog.TimingsMs
+				return result, nil
 			}
-		}
-
-		releaseProxy()
-		s.accountSvc.ReleaseImageSlot(acc.ID)
-
-		if len(fileIDs) == 0 {
-			s.accountSvc.RecordOutcome(acc.ID, true, false, false, "")
-			result.TextReview = assistantText
-			attLog.Status, attLog.Outcome, attLog.ResultStatus = "text_review", "text_review", "success"
-			attLog.StatusCode = 200
+			lastErr = errors.New("上游返回图像但下载失败")
+			if len(downloadErrors) > 0 {
+				lastErr = fmt.Errorf("上游返回图像但下载失败：%s", strings.Join(downloadErrors, "；"))
+			}
+			attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "generated_but_delivery_failed"
+			attLog.UpstreamError = lastErr.Error()
+			attLog.PublicError = lastErr.Error()
 			attLog.DurationMs = time.Since(attStart).Milliseconds()
 			result.AttemptLogs = append(result.AttemptLogs, attLog)
-			result.TimingsMs = attLog.TimingsMs
-			return result, nil
+			// Image was generated but delivery failed: release only, no
+			// success/daily bookkeeping and no cooldown.
+			s.accountSvc.FinishImageLease(lease, account.LeaseReleaseOnly, account.LeaseFinishOptions{})
+			accountDone = true
 		}
-
-		dlStart := time.Now()
-		downloadErrors := make([]string, 0)
-		for _, fid := range fileIDs {
-			raw, _, dlErr := s.upstream.DownloadAsset(ctx, acc, proxyURL, fid)
-			if dlErr != nil {
-				downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s：%v", fid, dlErr))
-				continue
-			}
-			asset, aErr := s.processAndSaveImage(ctx, raw, req.Size, outFmt, req.Prompt)
-			if aErr != nil {
-				downloadErrors = append(downloadErrors, fmt.Sprintf("文件 %s 保存失败：%v", fid, aErr))
-				continue
-			}
-			result.Assets = append(result.Assets, asset)
+		if fatalErr != nil {
+			return result, fatalErr
 		}
-		attLog.TimingsMs["download_ms"] = int(time.Since(dlStart).Milliseconds())
-
-		if cfg.ImageRemoveConversationAfterResult && convRes.ConversationID != "" {
-			_ = s.upstream.DeleteConversation(ctx, acc, proxyURL, convRes.ConversationID)
-		}
-
-		if len(result.Assets) > 0 {
-			s.accountSvc.RecordOutcome(acc.ID, true, false, false, "")
-			attLog.Status, attLog.Outcome, attLog.ResultStatus = "success", "success", "success"
-			attLog.StatusCode = 200
-			attLog.DurationMs = time.Since(attStart).Milliseconds()
-			result.AttemptLogs = append(result.AttemptLogs, attLog)
-			result.TimingsMs = attLog.TimingsMs
-			return result, nil
-		}
-		lastErr = errors.New("上游返回图像但下载失败")
-		if len(downloadErrors) > 0 {
-			lastErr = fmt.Errorf("上游返回图像但下载失败：%s", strings.Join(downloadErrors, "；"))
-		}
-		attLog.Status, attLog.Outcome, attLog.ResultStatus = "failed", "failed", "generated_but_delivery_failed"
-		attLog.UpstreamError = lastErr.Error()
-		attLog.PublicError = lastErr.Error()
-		attLog.DurationMs = time.Since(attStart).Milliseconds()
-		result.AttemptLogs = append(result.AttemptLogs, attLog)
 	}
 
 	return result, lastErr
@@ -1064,7 +1309,7 @@ func (s *Service) processAndSaveImage(ctx context.Context, raw []byte, size, out
 			processed = conv
 		}
 	}
-	entry, pubURL, err := s.storageSvc.Save(ctx, processed, outFmt)
+	entry, pubURL, err := s.storageSvc.SaveWithPrompt(ctx, processed, outFmt, prompt)
 	if err != nil {
 		return ImageTaskAsset{}, err
 	}
@@ -1139,7 +1384,7 @@ func (s *Service) generateSVG(ctx context.Context, req GenerateRequest) (SyncGen
 	if err := media.ValidateStaticSVG(svgBytes); err != nil {
 		return SyncGenerateResult{}, err
 	}
-	entry, pubURL, err := s.storageSvc.Save(ctx, svgBytes, "svg")
+	entry, pubURL, err := s.storageSvc.SaveWithPrompt(ctx, svgBytes, "svg", req.Prompt)
 	if err != nil {
 		return SyncGenerateResult{}, err
 	}
@@ -1183,7 +1428,7 @@ func (s *Service) RunSingleAccountImageTest(ctx context.Context, acc database.Up
 		if len(imgs) == 0 {
 			return "", time.Since(start).Milliseconds(), errors.New("未返回图片")
 		}
-		_, pubURL, err := s.storageSvc.Save(ctx, imgs[0], "png")
+		_, pubURL, err := s.storageSvc.SaveWithPrompt(ctx, imgs[0], "png", prompt)
 		return pubURL, time.Since(start).Milliseconds(), err
 	}
 	convRes, err := s.upstream.StreamConversation(ctx, acc, proxyURL, chatgpt.ConversationRequest{
@@ -1217,6 +1462,6 @@ func (s *Service) RunSingleAccountImageTest(ctx context.Context, acc database.Up
 	if err != nil {
 		return "", time.Since(start).Milliseconds(), err
 	}
-	_, pubURL, err := s.storageSvc.Save(ctx, raw, "")
+	_, pubURL, err := s.storageSvc.SaveWithPrompt(ctx, raw, "", prompt)
 	return pubURL, time.Since(start).Milliseconds(), err
 }

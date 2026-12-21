@@ -13,12 +13,59 @@ import (
 	"github.com/google/uuid"
 
 	"chatgpt2api/internal/api/httpx"
+	"chatgpt2api/internal/domain/account"
+	"chatgpt2api/internal/domain/auth"
 	"chatgpt2api/internal/domain/calllog"
 	"chatgpt2api/internal/domain/editablefile"
 	"chatgpt2api/internal/domain/imagetask"
 	"chatgpt2api/internal/protocol/chat"
 	"chatgpt2api/internal/protocol/tokenizer"
 )
+
+// imageErrorStatus maps an image generation error to an HTTP status,
+// setting Retry-After when every account is cooling down / daily-limited.
+// applyIdentityAccess copies the caller key's plan/route/group
+// authorization into an image request. Admins are unrestricted even if a
+// stored key row carries restrictions; empty means unrestricted.
+func applyIdentityAccess(req *imagetask.GenerateRequest, id *auth.Identity) {
+	if id == nil || id.IsAdmin() {
+		return
+	}
+	req.AllowedPlans = id.AllowedPlans
+	req.AllowedRoutes = id.AllowedRoutes
+	req.AllowedGroupIDs = id.AllowedGroupIDs
+}
+
+// writeImageError writes an image generation error, projecting the stable
+// NoImageAccountError code (no_authorized_image_account vs
+// image_account_cooling) when present.
+func writeImageError(w http.ResponseWriter, err error) {
+	status := imageErrorStatus(w, err)
+	var noAcc *account.NoImageAccountError
+	if errors.As(err, &noAcc) && noAcc.Code != "" {
+		httpx.WriteErrorDetail(w, status, map[string]any{
+			"code":  noAcc.Code,
+			"error": err.Error(),
+		})
+		return
+	}
+	httpx.WriteError(w, status, err.Error())
+}
+
+func imageErrorStatus(w http.ResponseWriter, err error) int {
+	var noAcc *account.NoImageAccountError
+	if errors.As(err, &noAcc) {
+		if noAcc.RetryAfterSecs > 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt(noAcc.RetryAfterSecs, 10))
+			return http.StatusTooManyRequests
+		}
+		return http.StatusServiceUnavailable
+	}
+	if errors.Is(err, imagetask.ErrInvalid) {
+		return http.StatusBadRequest
+	}
+	return http.StatusBadGateway
+}
 
 func mountAIRoutes(r chi.Router, d Dependencies) {
 	// Public published editable-file download endpoint
@@ -70,7 +117,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			}
 
 			if isImageChat {
-				handleImageChatCompletion(w, r, d, id.ID, id.Name, body.Model, body.Messages, body.Prompt, body.N, body.Stream, body.OutputFormat, body.FrameCount, body.FrameDurationMs)
+				handleImageChatCompletion(w, r, d, id, body.Model, body.Messages, body.Prompt, body.N, body.Stream, body.OutputFormat, body.FrameCount, body.FrameDurationMs)
 				return
 			}
 
@@ -91,6 +138,10 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				}
 			}
 
+			if err := expandUploadSourcesInValue(body.Messages, d.imageSourceDeps(id)); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/chat/completions", body.Model, "chat")
@@ -130,6 +181,10 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			}
 			model, _ := body["model"].(string)
 			stream, _ := body["stream"].(bool)
+			if err := expandUploadSourcesInValue(body, d.imageSourceDeps(id)); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/responses", model, "responses")
@@ -165,6 +220,10 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			}
 			model, _ := body["model"].(string)
 			stream, _ := body["stream"].(bool)
+			if err := expandUploadSourcesInValue(body, d.imageSourceDeps(id)); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/messages", model, "messages")
@@ -237,7 +296,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			return func(w http.ResponseWriter, r *http.Request) {
 				id := httpx.IdentityFromContext(r.Context())
 				pCfg := d.Settings.Get().ProxyRuntime
-				req, err := parseImageEditInput(r, pCfg.ResourceProxyURL, pCfg.SkipSSLVerify)
+				req, err := parseImageEditInput(r, d.imageSourceDeps(id), pCfg.ResourceProxyURL, pCfg.SkipSSLVerify)
 				if err != nil || strings.TrimSpace(req.Prompt) == "" {
 					msg := "prompt 不能为空"
 					if err != nil {
@@ -247,6 +306,7 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 					return
 				}
 				req.OwnerID = id.ID
+				applyIdentityAccess(&req, id)
 				req.Mode = mode
 				if req.ResponseFormat == "" {
 					req.ResponseFormat = "b64_json"
@@ -270,14 +330,11 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 						RequestSummary: req.Prompt, Attempts: res.AttemptLogs, TimingsMs: res.TimingsMs,
 					})
 					if req.Stream {
+						_ = imageErrorStatus(w, err) // sets Retry-After when cooling
 						writeImageSSEError(w, eventPrefix+".failed", err.Error())
 						return
 					}
-					status := http.StatusBadGateway
-					if errors.Is(err, imagetask.ErrInvalid) {
-						status = http.StatusBadRequest
-					}
-					httpx.WriteError(w, status, err.Error())
+					writeImageError(w, err)
 					return
 				}
 
@@ -405,6 +462,14 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 						kind = "ppt"
 					}
 				}
+				for i, src := range body.Base64Images {
+					expanded, expErr := expandUploadSourceString(src, d.imageSourceDeps(id))
+					if expErr != nil {
+						httpx.WriteError(w, http.StatusBadRequest, expErr.Error())
+						return
+					}
+					body.Base64Images[i] = expanded
+				}
 				task, err := d.EditableFile.CreateTask(id.ID, kind, body.Prompt, body.ClientTaskID, body.Base64Images)
 				if err != nil {
 					httpx.WriteError(w, http.StatusBadRequest, err.Error())
@@ -438,7 +503,8 @@ func handleImageChatCompletion(
 	w http.ResponseWriter,
 	r *http.Request,
 	d Dependencies,
-	callerID, callerName, model string,
+	identity *auth.Identity,
+	model string,
 	messages []map[string]any,
 	promptFallback string,
 	n int,
@@ -448,6 +514,7 @@ func handleImageChatCompletion(
 ) {
 	prompt := strings.TrimSpace(promptFallback)
 	var refImgs [][]byte
+	var refImgRefs []string
 	pCfg := d.Settings.Get().ProxyRuntime
 	for i := len(messages) - 1; i >= 0; i-- {
 		if role, _ := messages[i]["role"].(string); role == "user" {
@@ -470,8 +537,9 @@ func handleImageChatCompletion(
 								if len(refImgs) >= maxImageInputs {
 									break
 								}
-								if imgBytes, rErr := resolveImageSourceString(r.Context(), src, pCfg.ResourceProxyURL, pCfg.SkipSSLVerify); rErr == nil && len(imgBytes) > 0 {
+								if imgBytes, ref, rErr := resolveImageSourceStringRef(r.Context(), src, d.imageSourceDeps(identity), pCfg.ResourceProxyURL, pCfg.SkipSSLVerify); rErr == nil && len(imgBytes) > 0 {
 									refImgs = append(refImgs, imgBytes)
+									refImgRefs = append(refImgRefs, ref)
 								}
 							}
 						}
@@ -495,21 +563,25 @@ func handleImageChatCompletion(
 		mode = "edit"
 	}
 
+	callerID, callerName := identity.ID, identity.Name
 	callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	start := time.Now()
 	d.Monitor.StartCall(callID, "/v1/chat/completions", model, "image_chat")
-	res, err := d.ImageTask.GenerateSync(r.Context(), imagetask.GenerateRequest{
-		OwnerID:         callerID,
-		Mode:            mode,
-		Prompt:          prompt,
-		Model:           model,
-		N:               n,
-		OutputFormat:    outputFormat,
-		FrameCount:      frameCount,
-		FrameDurationMs: frameDurationMs,
-		ResponseFormat:  "b64_json",
-		ReferenceImgs:   refImgs,
-	})
+	genReq := imagetask.GenerateRequest{
+		OwnerID:          callerID,
+		Mode:             mode,
+		Prompt:           prompt,
+		Model:            model,
+		N:                n,
+		OutputFormat:     outputFormat,
+		FrameCount:       frameCount,
+		FrameDurationMs:  frameDurationMs,
+		ResponseFormat:   "b64_json",
+		ReferenceImgs:    refImgs,
+		ReferenceImgRefs: refImgRefs,
+	}
+	applyIdentityAccess(&genReq, identity)
+	res, err := d.ImageTask.GenerateSync(r.Context(), genReq)
 	durMs := time.Since(start).Milliseconds()
 
 	if err != nil {
@@ -521,7 +593,7 @@ func handleImageChatCompletion(
 			AccountEmail: res.AccountEmail, AccountSwitched: res.Switched, AttemptCount: res.Attempts,
 			ErrorMessage: err.Error(), RequestSummary: prompt, Attempts: res.AttemptLogs, TimingsMs: res.TimingsMs,
 		})
-		httpx.WriteError(w, http.StatusBadGateway, err.Error())
+		writeImageError(w, err)
 		return
 	}
 

@@ -308,9 +308,9 @@
           type="button"
           class="studio-message-reference-thumb"
           :title="reference.name"
-          @click="$emit('preview', reference.dataUrl, reference.name || `参考图 ${referenceIndex + 1}`)"
+          @click="previewReference(reference, referenceIndex)"
         >
-          <img :src="reference.dataUrl" :alt="reference.name || `参考图 ${referenceIndex + 1}`" loading="lazy" />
+          <StudioReferenceThumb :source="reference.url || reference.dataUrl" :alt="reference.name || `参考图 ${referenceIndex + 1}`" />
         </button>
       </div>
     </div>
@@ -330,7 +330,9 @@ import {
   type EditableFileTaskDownloadType,
 } from './editableFileTaskView'
 import StudioMarkdownContent from './StudioMarkdownContent.vue'
-import type { StudioImageAssetView, StudioImageCompareSource, StudioMessage } from './types'
+import StudioReferenceThumb from './StudioReferenceThumb.vue'
+import { resolveReferenceImageSrc } from '@/api/uploads'
+import type { StudioImageAssetView, StudioImageCompareSource, StudioMessage, StudioReferenceImage } from './types'
 
 export type StudioMessageActionKey = 'copy' | 'edit' | 'resend' | 'fill' | 'resume-poll' | 'retry' | 'delete'
 
@@ -365,7 +367,7 @@ defineProps<{
   message: StudioMessageView
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   action: [key: StudioMessageActionKey, message: StudioMessage]
   'toggle-expanded': [message: StudioMessage]
   'open-search-sources': [message: StudioMessage]
@@ -377,6 +379,11 @@ defineEmits<{
 }>()
 
 const toast = useToast()
+
+async function previewReference(reference: StudioReferenceImage, index: number) {
+  const src = await resolveReferenceImageSrc(reference.url || reference.dataUrl).catch(() => '')
+  if (src) emit('preview', src, reference.name || `参考图 ${index + 1}`)
+}
 const {
   isDownloading: isDownloadingFileTask,
   download: downloadFileTask,

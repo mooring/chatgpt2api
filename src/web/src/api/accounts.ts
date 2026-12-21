@@ -86,6 +86,14 @@ export interface Account {
   success_count: number
   failure_count: number
   image_inflight: number
+  upload_inflight: number
+  cooldown_kind: '' | 'image' | 'upload'
+  cooldown_until: number | null
+  cooldown_reason: string
+  image_cooldown_until: number
+  upload_cooldown_until: number
+  daily_image_date: string
+  daily_image_count: number
   last_remote_check_result: string
   last_remote_check_attempt_at?: number | null
   last_remote_checked_at?: number | null
@@ -480,6 +488,7 @@ async function pollAccountOperation(
     | '/api/accounts/sync'
     | '/api/accounts/refresh-access-token'
     | '/api/accounts/memory'
+    | '/api/accounts/conversations/clear'
     | '/api/accounts/batch-update'
     | '/api/accounts',
   target: AccountSelectionTarget,
@@ -595,6 +604,11 @@ async function deleteAccounts(
 }
 
 export const accountsApi = {
+  clearCooldown: (accountIds: string[], kind: '' | 'all' | 'image' | 'upload' = 'all') =>
+    apiClient.post<
+      { account_ids: string[]; kind: string },
+      { cleared_ids: string[]; kind: string; errors: AccountMutationError[] }
+    >('/api/accounts/cooldown/clear', { account_ids: accountIds, kind }),
   list: async (params?: AccountListParams) => {
     const response = await apiClient.get<never, BackendAccountsResponse>('/api/accounts', {
       params: params || undefined,
@@ -834,6 +848,12 @@ export const accountsApi = {
     targetCount,
     extraPayload: { action },
   }),
+
+  clearConversationsWithProgress: (
+    target: AccountSelectionTarget,
+    onProgress?: (progress: AccountOperationProgress) => void,
+    targetCount?: number,
+  ) => pollAccountOperation('/api/accounts/conversations/clear', target, onProgress, { targetCount }),
 
   previewSelection: (selection: AccountSelectionScope) =>
     apiClient.post<

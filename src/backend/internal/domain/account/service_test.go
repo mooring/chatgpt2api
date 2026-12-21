@@ -158,6 +158,10 @@ func (failingAccountUpstream) ManageMemory(context.Context, database.UpstreamAcc
 	return UpstreamMemoryOutcome{Error: "上游记忆失败：HTTP 503"}
 }
 
+func (failingAccountUpstream) ClearConversations(context.Context, database.UpstreamAccount, string) UpstreamClearConversationsOutcome {
+	return UpstreamClearConversationsOutcome{StatusCode: 503, Error: "清空官网聊天失败 HTTP 503"}
+}
+
 func TestAccountProjectionCleansJSONErrorDetail(t *testing.T) {
 	dbURL := "sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "clean-error.db"))
 	db, err := database.Open(dbURL)

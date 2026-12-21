@@ -50,6 +50,10 @@ type ImageAsset struct {
 	SHA256         string `gorm:"column:sha256;type:text"`
 	GenBoxPushJSON string `gorm:"column:genbox_push_json;type:text"`
 	NeverExpire    bool   `gorm:"column:never_expire;not null;default:false"`
+	// Prompt is the generation prompt for gallery display/search. Nullable:
+	// AutoMigrate adds the column to existing databases and rows saved before
+	// prompt persistence (or via import) keep an empty prompt.
+	Prompt string `gorm:"column:prompt;type:text"`
 }
 
 func (ImageAsset) TableName() string { return "image_assets" }
@@ -92,8 +96,9 @@ type ImageTask struct {
 	FrameDurationMs int    `gorm:"column:frame_duration_ms;not null"`
 	AccountID       uint64 `gorm:"column:account_id;not null"`
 	ConversationID  string `gorm:"column:conversation_id;type:text;not null"`
-	// ReferenceImgsJSON stores the base64-encoded reference images so a
-	// restarted server can resume polling or re-run the task.
+	// ReferenceImgsJSON stores reference images as /api/uploads/<name>
+	// URLs (legacy rows may hold base64) so a restarted server can resume
+	// polling or re-run the task without embedding image bytes.
 	ReferenceImgsJSON string `gorm:"column:reference_imgs_json;type:text;not null"`
 }
 

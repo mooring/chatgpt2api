@@ -20,7 +20,7 @@
         <Input
           :model-value="searchQuery"
           type="text"
-          placeholder="搜索文件名、路径、标签"
+          placeholder="搜索文件名、路径、标签、提示词"
           block
           root-class="gallery-filter-search"
           @update:model-value="searchQuery = $event"
@@ -139,6 +139,7 @@
             :selected="isSelected(file.path)"
             :previewable="canPreviewFile(file)"
             :copied="copiedFileKey === file.path"
+            :prompt-copied="copiedPromptKey === file.path"
             :image-url="galleryCardImageUrl(file)"
             :storage-label="storageLabel(file)"
             :size-label="formatSize(file.size_bytes)"
@@ -152,6 +153,7 @@
             @select="handleCardSelect"
             @image-error="handleCardImageError"
             @copy="copyFileLink"
+            @copy-prompt="copyPrompt"
             @edit-tags="openTagEditor"
             @download="downloadFile"
             @genbox-push="handleGenBoxPush"
@@ -397,6 +399,7 @@ const fileActions = useGalleryFileActions({
   resolveUrl: getFileUrl,
 })
 const copiedFileKey = fileActions.copiedFileKey
+const copiedPromptKey = fileActions.copiedPromptKey
 const galleryInteractions = useGalleryInteractionRuntime({
   toast,
   files,
@@ -485,6 +488,7 @@ function galleryCardSignature(file: GalleryFile) {
     selected: isSelected(file.path),
     previewable: canPreviewFile(file),
     copied: copiedFileKey.value === file.path,
+    promptCopied: copiedPromptKey.value === file.path,
     imageUrl: galleryCardImageUrl(file),
     storageLabel: storageLabel(file),
     sizeLabel: formatSize(file.size_bytes),
@@ -512,6 +516,7 @@ function handleGalleryApplied() {
 
 const downloadFile = fileActions.downloadFile
 const copyFileLink = fileActions.copyFileLink
+const copyPrompt = fileActions.copyPrompt
 
 function clearGalleryTimers() {
   fileActions.clearCopyState()

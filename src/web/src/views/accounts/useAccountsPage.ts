@@ -347,6 +347,7 @@ export function useAccountsPage() {
   const toggleEnabled = accountCrud.toggleEnabled
   const syncAccount = accountCrud.syncAccount
   const refreshAccessToken = accountCrud.refreshAccessToken
+  const clearCooldown = accountCrud.clearCooldown
   const removeAccount = (item: Account) => runBulkAction(
     'delete',
     [item.id],
@@ -354,6 +355,11 @@ export function useAccountsPage() {
   )
   const runMemoryAction = (item: Account, action: AccountMemoryAction) => runBulkAction(
     action,
+    [item.id],
+    { [item.id]: item.email || item.display_name || item.id },
+  )
+  const clearConversations = (item: Account) => runBulkAction(
+    'clear_conversations',
     [item.id],
     { [item.id]: item.email || item.display_name || item.id },
   )
@@ -531,9 +537,11 @@ export function useAccountsPage() {
     toggleEnabled,
     syncAccount,
     refreshAccessToken,
+    clearCooldown,
     removeAccount,
     runBulkAction,
     runMemoryAction,
+    clearConversations,
     bindSelectedAccountsToGroup,
     exportAccounts,
   }

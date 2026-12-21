@@ -74,6 +74,13 @@ export function persistStudioConversations(conversations: StudioConversation[]) 
     messages: conversation.messages.slice(-160).map((message) => ({
       ...message,
       status: message.status === 'streaming' || message.status === 'sending' ? 'done' : message.status,
+      // Reference images persist as upload URLs only; legacy dataUrl
+      // entries (no URL) are kept so old history does not lose its image.
+      referenceImages: message.referenceImages?.map((reference) => (
+        reference.url
+          ? { id: reference.id, name: reference.name, url: reference.url }
+          : { id: reference.id, name: reference.name, dataUrl: reference.dataUrl }
+      )),
     })),
   }))
   setJsonPreference(preferenceKeys.studioConversations, payload)
@@ -220,17 +227,17 @@ function normalizeStudioImageCompareSource(value: unknown): StudioImageCompareSo
 function normalizeStudioReferenceImages(value: unknown): StudioReferenceImage[] | undefined {
   if (!Array.isArray(value)) return undefined
   const images = value
-    .map((item, index) => {
+    .map((item, index): StudioReferenceImage | null => {
       if (!item || typeof item !== 'object') return null
       const raw = item as Partial<StudioReferenceImage>
+      const url = cleanStudioText(raw.url)
       const dataUrl = cleanStudioText(raw.dataUrl)
-      if (!dataUrl) return null
+      if (!url && !dataUrl) return null
       return {
         id: cleanStudioText(raw.id) || createStudioId('source'),
         name: cleanStudioText(raw.name) || `参考图 ${index + 1}`,
-        type: cleanStudioText(raw.type) || 'image/png',
-        size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
-        dataUrl,
+        url: url || undefined,
+        dataUrl: url ? undefined : dataUrl,
       }
     })
     .filter((item): item is StudioReferenceImage => Boolean(item))

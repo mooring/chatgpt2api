@@ -29,6 +29,7 @@ import (
 	"chatgpt2api/internal/domain/remoteimport"
 	"chatgpt2api/internal/domain/retention"
 	"chatgpt2api/internal/domain/settings"
+	"chatgpt2api/internal/domain/upload"
 	"chatgpt2api/internal/imagedb"
 	"chatgpt2api/internal/protocol/chat"
 	"chatgpt2api/internal/protocol/filter"
@@ -113,6 +114,12 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("backfill account device IDs: %w", err)
 	}
+	// Image leases do not survive restart: clear inflight counters and
+	// fold legacy limited accounts into the image cooldown track.
+	if err := accountSvc.ResetImageLeasesOnStartup(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("reset image leases: %w", err)
+	}
 	upstreamClient := chatgpt.NewClient(settingsSvc)
 	accountSvc.SetUpstreamOps(upstreamClient)
 	remoteImportSvc := remoteimport.NewService(db.GORM, accountSvc)
@@ -130,7 +137,9 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	uploadSvc := upload.NewService(cfg.DataDir)
 	imgTaskSvc := imagetask.NewService(imageDB, settingsSvc, accountSvc, catalogSvc, imgStorageSvc, filterSvc, upstreamClient)
+	imgTaskSvc.SetUploadStore(uploadSvc)
 	imgTaskSvc.SetProxySlotAcquirer(proxySvc.AcquireImageSlot)
 	chatSvc.SetImageGenerator(func(ctx context.Context, model, prompt string) (string, string, error) {
 		res, err := imgTaskSvc.GenerateSync(ctx, imagetask.GenerateRequest{
@@ -179,6 +188,10 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 	}
 	backupSvc := backup.NewService(db, imageDB, cfg.DataDir, settingsSvc)
 	retentionSvc := retention.NewService(callLogSvc, imgStorageSvc)
+	retentionSvc.SetUploadService(uploadSvc)
+	// Reference uploads expire after 7 days regardless of retention
+	// settings: clean once at startup, then on the retention ticker.
+	_, _, _ = uploadSvc.CleanupExpired(time.Now(), false)
 	webHandler, err := webui.NewHandler(cfg.WebDir)
 	if err != nil {
 		_ = imageDB.Close()
@@ -203,6 +216,7 @@ func New(cfg *config.BootstrapConfig) (*App, error) {
 		Prompt:       promptSvc,
 		Backup:       backupSvc,
 		Retention:    retentionSvc,
+		Upload:       uploadSvc,
 		WebUI:        webHandler,
 	}
 

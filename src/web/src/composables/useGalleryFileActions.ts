@@ -38,16 +38,23 @@ async function copyTextToClipboard(value: string) {
 export function useGalleryFileActions(options: GalleryFileActionsOptions = {}) {
   const toast = useToast()
   const copiedFileKey = ref('')
+  const copiedPromptKey = ref('')
   let copyResetTimer: number | null = null
+  let promptCopyResetTimer: number | null = null
 
   const resolveUrl = options.resolveUrl || resolveGalleryFileUrl
   const copyResetMs = options.copyResetMs ?? 1800
 
   function clearCopyState() {
     copiedFileKey.value = ''
+    copiedPromptKey.value = ''
     if (copyResetTimer !== null) {
       window.clearTimeout(copyResetTimer)
       copyResetTimer = null
+    }
+    if (promptCopyResetTimer !== null) {
+      window.clearTimeout(promptCopyResetTimer)
+      promptCopyResetTimer = null
     }
   }
 
@@ -69,6 +76,23 @@ export function useGalleryFileActions(options: GalleryFileActionsOptions = {}) {
     } catch {
       clearCopyState()
       toast.error(options.copyErrorMessage || '复制链接失败。', options.copyErrorTitle || '复制失败')
+    }
+  }
+
+  async function copyPrompt(file: GalleryFile | null) {
+    if (!file?.prompt) return
+    try {
+      await copyTextToClipboard(file.prompt)
+      copiedPromptKey.value = file.path
+      if (promptCopyResetTimer !== null) window.clearTimeout(promptCopyResetTimer)
+      promptCopyResetTimer = window.setTimeout(() => {
+        copiedPromptKey.value = ''
+        promptCopyResetTimer = null
+      }, copyResetMs)
+      toast.success('提示词已复制。', '复制成功')
+    } catch {
+      copiedPromptKey.value = ''
+      toast.error('复制提示词失败。', '复制失败')
     }
   }
 
@@ -96,8 +120,10 @@ export function useGalleryFileActions(options: GalleryFileActionsOptions = {}) {
 
   return {
     copiedFileKey,
+    copiedPromptKey,
     clearCopyState,
     copyFileLink,
+    copyPrompt,
     downloadFile,
   }
 }

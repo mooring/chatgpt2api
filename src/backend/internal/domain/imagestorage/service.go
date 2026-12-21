@@ -55,6 +55,7 @@ type IndexEntry struct {
 	SHA256      string           `json:"sha256,omitempty"`
 	GenBoxPush  *GenBoxPushState `json:"genbox_push,omitempty"`
 	NeverExpire bool             `json:"never_expire,omitempty"`
+	Prompt      string           `json:"prompt,omitempty"`
 }
 
 type GalleryItem struct {
@@ -79,6 +80,7 @@ type GalleryItem struct {
 	Width            *int             `json:"width"`
 	Height           *int             `json:"height"`
 	GenBoxPush       *GenBoxPushState `json:"genbox_push"`
+	Prompt           string           `json:"prompt"`
 }
 
 type GalleryPage struct {
@@ -159,6 +161,7 @@ func (s *Service) loadFromDatabase() error {
 			WebDAV:      row.WebDAV,
 			SHA256:      row.SHA256,
 			NeverExpire: row.NeverExpire,
+			Prompt:      row.Prompt,
 		}
 		if row.GenBoxPushJSON != "" {
 			var push GenBoxPushState
@@ -205,6 +208,7 @@ func assetRowFromEntry(entry IndexEntry) (imagedb.ImageAsset, error) {
 		SHA256:         entry.SHA256,
 		GenBoxPushJSON: pushJSON,
 		NeverExpire:    entry.NeverExpire,
+		Prompt:         entry.Prompt,
 	}, nil
 }
 
@@ -289,6 +293,12 @@ func (s *Service) ThumbnailURL(relPath string) string {
 
 // Save stores a new image asset according to configured local/webdav/both mode.
 func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (IndexEntry, string, error) {
+	return s.SaveWithPrompt(ctx, data, formatHint, "")
+}
+
+// SaveWithPrompt is Save plus the generation prompt, persisted on the gallery
+// catalog row for display and search. An empty prompt is stored as-is.
+func (s *Service) SaveWithPrompt(ctx context.Context, data []byte, formatHint, prompt string) (IndexEntry, string, error) {
 	fmtName, w, h, _ := media.DetectFormatAndSize(data)
 	if fmtName == "" {
 		fmtName = formatHint
@@ -352,6 +362,7 @@ func (s *Service) Save(ctx context.Context, data []byte, formatHint string) (Ind
 		SHA256:    hex.EncodeToString(sum[:]),
 		// Generated/imported images never expire unless explicitly unmarked.
 		NeverExpire: true,
+		Prompt:      prompt,
 	}
 
 	s.mu.Lock()
@@ -483,7 +494,8 @@ func (s *Service) QueryGallery(startDate, endDate, tag, search string, page, pag
 			}
 		}
 		if kw := strings.ToLower(strings.TrimSpace(search)); kw != "" {
-			if !strings.Contains(strings.ToLower(e.Filename), kw) && !strings.Contains(strings.ToLower(e.Path), kw) {
+			if !strings.Contains(strings.ToLower(e.Filename), kw) && !strings.Contains(strings.ToLower(e.Path), kw) &&
+				!strings.Contains(strings.ToLower(e.Prompt), kw) {
 				continue
 			}
 		}
@@ -533,6 +545,7 @@ func (s *Service) QueryGallery(startDate, endDate, tag, search string, page, pag
 			Width:            e.Width,
 			Height:           e.Height,
 			GenBoxPush:       e.GenBoxPush,
+			Prompt:           e.Prompt,
 		})
 	}
 

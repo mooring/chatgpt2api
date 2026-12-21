@@ -13,8 +13,8 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import type { useAccountBulkProgressRuntime } from './accountBulkProgressRuntime'
 
-export type AccountBulkAction = 'sync' | 'refresh-access-token' | 'enable' | 'disable' | 'delete' | AccountMemoryAction
-type AccountRemoteAction = Extract<AccountBulkAction, 'sync' | 'refresh-access-token' | AccountMemoryAction>
+export type AccountBulkAction = 'sync' | 'refresh-access-token' | 'enable' | 'disable' | 'delete' | 'clear_conversations' | AccountMemoryAction
+type AccountRemoteAction = Extract<AccountBulkAction, 'sync' | 'refresh-access-token' | 'clear_conversations' | AccountMemoryAction>
 type AccountMutationAction = Exclude<AccountBulkAction, AccountRemoteAction>
 
 type AccountSelectionAdapter = {
@@ -67,6 +67,7 @@ function remoteActionMeta(action: AccountRemoteAction) {
     disable_memory: { title: '批量关闭记忆', singleTitle: '关闭记忆', verb: '关闭记忆', kind: 'memory' as const },
     refresh_memory: { title: '批量刷新记忆状态', singleTitle: '刷新记忆状态', verb: '刷新记忆状态', kind: 'memory' as const },
     clear_memory: { title: '批量清空记忆', singleTitle: '清空记忆', verb: '清空记忆', kind: 'memory' as const },
+    clear_conversations: { title: '批量清空官网聊天', singleTitle: '清空官网聊天', verb: '清空官网聊天', kind: 'memory' as const },
   }[action]
 }
 
@@ -89,8 +90,10 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
       title,
       message: action === 'clear_memory'
         ? `${message}此操作将永久删除已保存的记忆，无法恢复，不会切换记忆开关。`
-        : action === 'disable_memory' ? `${message}关闭记忆不会删除已有记忆。` : message,
-      confirmText: action === 'clear_memory' ? '永久清空记忆' : `开始${meta.verb}`,
+        : action === 'clear_conversations'
+          ? `${message}此操作将清空这些账号在 ChatGPT 官网的全部聊天记录，无法恢复。`
+          : action === 'disable_memory' ? `${message}关闭记忆不会删除已有记忆。` : message,
+      confirmText: action === 'clear_memory' ? '永久清空记忆' : action === 'clear_conversations' ? '永久清空聊天' : `开始${meta.verb}`,
       cancelText: '取消',
     })
     if (!confirmed) return
@@ -102,12 +105,14 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
         ? accountsApi.syncAccountsWithProgress
         : action === 'refresh-access-token'
           ? accountsApi.refreshAccessTokensWithProgress
-          : (requestTarget, onProgress, count) => accountsApi.memoryWithProgress(
-            requestTarget,
-            { enable_memory: 'enable', disable_memory: 'disable', refresh_memory: 'refresh', clear_memory: 'clear' }[action] as 'enable' | 'disable' | 'refresh' | 'clear',
-            onProgress,
-            count,
-          )
+          : action === 'clear_conversations'
+            ? accountsApi.clearConversationsWithProgress
+            : (requestTarget, onProgress, count) => accountsApi.memoryWithProgress(
+              requestTarget,
+              { enable_memory: 'enable', disable_memory: 'disable', refresh_memory: 'refresh', clear_memory: 'clear' }[action] as 'enable' | 'disable' | 'refresh' | 'clear',
+              onProgress,
+              count,
+            )
       const result = await request(target, (progress) => {
         options.bulkProgress.update({
           ...progress,
@@ -162,7 +167,7 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
       return
     }
 
-    if (action === 'sync' || action === 'refresh-access-token' || action === 'enable_memory' || action === 'disable_memory' || action === 'refresh_memory' || action === 'clear_memory') {
+    if (action === 'sync' || action === 'refresh-access-token' || action === 'enable_memory' || action === 'disable_memory' || action === 'refresh_memory' || action === 'clear_memory' || action === 'clear_conversations') {
       await runRemoteActionWithProgress(action, target, targetCount, useSelectionScope)
       return
     }

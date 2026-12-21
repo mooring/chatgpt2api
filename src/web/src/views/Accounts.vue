@@ -180,6 +180,8 @@
               @sync-account="syncAccount"
               @refresh-access-token="refreshAccessToken"
               @memory-action="runMemoryAction"
+              @clear-cooldown="clearCooldown"
+              @clear-conversations="clearConversations"
               @remove="removeAccount"
             />
       </TableShell>
@@ -215,6 +217,8 @@
           @sync-account="syncAccount"
           @refresh-access-token="refreshAccessToken"
           @memory-action="runMemoryAction"
+          @clear-cooldown="clearCooldown"
+          @clear-conversations="clearConversations"
           @remove="removeAccount"
         />
       </div>
@@ -948,9 +952,11 @@ const {
   toggleEnabled,
   syncAccount,
   refreshAccessToken,
+  clearCooldown,
   removeAccount,
   runBulkAction,
   runMemoryAction,
+  clearConversations,
   bindSelectedAccountsToGroup,
   exportAccounts,
 } = useAccountsPage()

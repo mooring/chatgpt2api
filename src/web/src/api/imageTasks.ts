@@ -352,11 +352,8 @@ function createEditForm(input: CreateEditTaskInput) {
   if (input.frameCount !== undefined) form.append('frame_count', String(input.frameCount))
   if (input.frameDurationMs !== undefined) form.append('frame_duration_ms', String(input.frameDurationMs))
 
-  const imageUrls = normalizeUrlList(input.imageUrls)
-  if (imageUrls.length === 1) {
-    form.append('image_url', imageUrls[0])
-  } else if (imageUrls.length > 1) {
-    form.append('images', JSON.stringify(imageUrls))
+  for (const imageUrl of normalizeUrlList(input.imageUrls)) {
+    form.append('image_url', imageUrl)
   }
 
   for (const file of input.files || []) {

@@ -48,6 +48,12 @@
           </template>
           <SettingsNumberInput :field="imageMaxNField" />
         </FormField>
+        <FormField label="单账号每日图片上限">
+          <template #label-extra>
+            <HelpTip text="按上海时区自然日统计每个账号成功生成的图片数，达到上限后当天不再分配该账号。默认 0 表示不限制。" />
+          </template>
+          <SettingsNumberInput :field="imageAccountDailyLimitField" />
+        </FormField>
 
         <FormField label="账号批量任务并发">
           <template #label-extra>
@@ -124,6 +130,7 @@ const props = defineProps<{
   imagePollIntervalField: NumberSettingField
   imageAccountConcurrencyField: NumberSettingField
   imageMaxNField: NumberSettingField
+  imageAccountDailyLimitField: NumberSettingField
   accountProcessingConcurrencyField: NumberSettingField
 }>()
 

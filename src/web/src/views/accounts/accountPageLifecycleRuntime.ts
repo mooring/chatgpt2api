@@ -33,8 +33,18 @@ type AccountPageLifecycleRuntimeOptions = {
   shouldSkipRefresh: () => boolean
 }
 
+// Automatic refreshes (page re-activation / visibility return) are gated
+// while a modal is open or an operation is running, and throttled to at
+// most one per 2s; a gated/throttled request stays pending and fires once
+// the gate opens and the throttle window passes. Manual refresh() and
+// filter-driven reloads are not throttled.
+const AUTO_REFRESH_THROTTLE_MS = 2000
+
 export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRuntimeOptions) {
   let ready = false
+  let lastAutoRefreshAt = 0
+  let autoRefreshPending = false
+  const autoRefreshTimerKey = `${options.reloadTimerKey}:auto-refresh`
   const listReloadDebounce = usePageDebouncedAction({
     runtime: options.runtime,
     key: options.reloadTimerKey,
@@ -72,6 +82,7 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
     options.invalidateData()
     options.invalidateGroups()
     clearListReloadTimer()
+    options.runtime.clearTimer(autoRefreshTimerKey)
   }
 
   async function refresh(silentErrorToast = true) {
@@ -80,6 +91,33 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
       options.loadGroups({ silentErrorToast }),
     ])
   }
+
+  function requestAutoRefresh() {
+    if (options.shouldSkipRefresh()) {
+      autoRefreshPending = true
+      return
+    }
+    const waitMs = lastAutoRefreshAt + AUTO_REFRESH_THROTTLE_MS - Date.now()
+    if (waitMs > 0) {
+      autoRefreshPending = true
+      options.runtime.setTimer(autoRefreshTimerKey, waitMs, () => {
+        if (autoRefreshPending) requestAutoRefresh()
+      })
+      return
+    }
+    autoRefreshPending = false
+    lastAutoRefreshAt = Date.now()
+    void refresh(true)
+  }
+
+  // Re-trigger a pending automatic refresh as soon as the modal/operation
+  // gate opens (the throttle check inside requestAutoRefresh still applies).
+  watch(
+    () => options.shouldSkipRefresh(),
+    (skipped) => {
+      if (!skipped && autoRefreshPending) requestAutoRefresh()
+    },
+  )
 
   watch(
     [options.keyword, options.statusFilter, options.groupFilter, options.memoryFilter],
@@ -111,13 +149,13 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
     if (initial) {
       void (async () => {
         applyPreferences()
+        lastAutoRefreshAt = Date.now()
         await refresh(true)
         ready = true
       })()
       return
     }
-    if (options.shouldSkipRefresh()) return
-    void refresh(true)
+    requestAutoRefresh()
   })
 
   options.runtime.onDeactivate(() => {
@@ -127,7 +165,7 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
   usePageVisibilityReload({
     runtime: options.runtime,
     invalidate,
-    reload: () => refresh(true),
+    reload: () => requestAutoRefresh(),
     shouldReload: () => !options.shouldSkipRefresh(),
   })
 

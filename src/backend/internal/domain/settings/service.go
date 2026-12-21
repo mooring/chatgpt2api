@@ -146,6 +146,7 @@ type Values struct {
 	ImagePollIntervalSecs              float64             `json:"image_poll_interval_secs"`
 	ImageAccountConcurrency            int                 `json:"image_account_concurrency"`
 	ImageMaxN                          int                 `json:"image_max_n"`
+	ImageAccountDailyLimit             int                 `json:"image_account_daily_limit"`
 	AccountProcessingConcurrency       int                 `json:"account_processing_concurrency"`
 	ImageAccountRetryEnabled           bool                `json:"image_account_retry_enabled"`
 	ImageUpscaleEnabled                bool                `json:"image_upscale_enabled"`
@@ -223,6 +224,7 @@ func DefaultValues() Values {
 		ImagePollIntervalSecs:              5.0,
 		ImageAccountConcurrency:            1,
 		ImageMaxN:                          4,
+		ImageAccountDailyLimit:             0,
 		AccountProcessingConcurrency:       30,
 		ImageAccountRetryEnabled:           true,
 		ImageUpscaleEnabled:                false,
@@ -555,6 +557,9 @@ func validateValues(v *Values) error {
 	if v.ImageMaxN < 1 {
 		return fmt.Errorf("%w: image_max_n must be >= 1", ErrValidation)
 	}
+	if v.ImageAccountDailyLimit < 0 {
+		return fmt.Errorf("%w: image_account_daily_limit must be >= 0", ErrValidation)
+	}
 	if v.AccountProcessingConcurrency < 1 || v.AccountProcessingConcurrency > 100 {
 		return fmt.Errorf("%w: account_processing_concurrency must be 1..100", ErrValidation)
 	}
@@ -769,6 +774,12 @@ func buildFieldMetadata(v Values) map[string]FieldMetadata {
 			Source:  src(v.ImageMaxN == def.ImageMaxN),
 			Default: def.ImageMaxN,
 			Min:     1,
+			Options: []string{},
+		},
+		"image_account_daily_limit": {
+			Source:  src(v.ImageAccountDailyLimit == def.ImageAccountDailyLimit),
+			Default: def.ImageAccountDailyLimit,
+			Min:     0,
 			Options: []string{},
 		},
 		"account_processing_concurrency": {

@@ -84,6 +84,18 @@
           <span class="file-countdown">{{ timeRemaining }}</span>
         </Tooltip>
       </div>
+      <div v-if="file.prompt" class="prompt-row">
+        <p class="file-prompt" :title="file.prompt">{{ file.prompt }}</p>
+        <button
+          type="button"
+          class="prompt-copy-btn"
+          :title="promptCopied ? '提示词已复制' : '复制提示词'"
+          :aria-label="`复制提示词 ${file.filename}`"
+          @click.stop="handleCopyPrompt"
+        >
+          <Icon :icon="promptCopied ? 'lucide:check' : 'lucide:copy'" />
+        </button>
+      </div>
       <div v-if="file.tags.length" class="tag-row">
         <button
           v-for="tag in file.tags"
@@ -110,6 +122,7 @@ const props = defineProps<{
   selected: boolean
   previewable: boolean
   copied: boolean
+  promptCopied: boolean
   imageUrl: string
   storageLabel: string
   sizeLabel: string
@@ -126,6 +139,7 @@ const emit = defineEmits<{
   (e: 'select', file: GalleryFile, checked: boolean): void
   (e: 'image-error', event: Event, file: GalleryFile): void
   (e: 'copy', file: GalleryFile): void
+  (e: 'copy-prompt', file: GalleryFile): void
   (e: 'edit-tags', file: GalleryFile): void
   (e: 'download', file: GalleryFile): void
   (e: 'genbox-push', file: GalleryFile): void
@@ -148,6 +162,10 @@ function handleImageError(event: Event) {
 
 function handleCopy() {
   emit('copy', props.file)
+}
+
+function handleCopyPrompt() {
+  emit('copy-prompt', props.file)
 }
 
 function handleEditTags() {
@@ -349,7 +367,7 @@ function handleTagClick(tag: string) {
 
 .file-info {
   display: flex;
-  height: 88px;
+  min-height: 88px;
   flex: 1 1 auto;
   flex-direction: column;
   padding: 10px;
@@ -394,6 +412,53 @@ function handleTagClick(tag: string) {
   color: hsl(25 95% 53%);
   font-weight: 500;
   cursor: help;
+}
+
+.prompt-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.file-prompt {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  font-size: 11px;
+  line-height: 1.45;
+  color: hsl(var(--muted-foreground));
+  word-break: break-word;
+}
+
+.prompt-copy-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background: hsl(var(--background));
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.prompt-copy-btn:hover {
+  border-color: hsl(var(--primary) / 0.45);
+  background: hsl(var(--primary) / 0.08);
+  color: hsl(var(--foreground));
+}
+
+.prompt-copy-btn svg {
+  width: 12px;
+  height: 12px;
 }
 
 .tag-row {

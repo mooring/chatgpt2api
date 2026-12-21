@@ -10,6 +10,8 @@ import { errorMessage } from '@/lib/errorMessage'
 export type UserKeyForm = {
   name: string
   key: string
+  allowedPlans: string[]
+  allowedRoutes: string[]
 }
 
 type SettingsUserKeysRuntimeOptions = {
@@ -18,11 +20,19 @@ type SettingsUserKeysRuntimeOptions = {
 }
 
 function createUserKeyForm(): UserKeyForm {
-  return { name: '', key: '' }
+  return { name: '', key: '', allowedPlans: [], allowedRoutes: [] }
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]) {
+  if (a.length !== b.length) return false
+  const set = new Set(b)
+  return a.every((value) => set.has(value))
 }
 
 export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptions) {
   const userKeys = ref<UserKey[]>([])
+  const availablePlans = ref<string[]>([])
+  const availableRoutes = ref<string[]>(['web', 'codex'])
   const userKeysLoaded = ref(false)
   const userKeysLoading = ref(false)
   const userKeyBusy = ref('')
@@ -85,16 +95,20 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
   }
 
   function openUserKeyCreateModal() {
+    if (!userKeysLoaded.value) void loadUserKeys()
     clearNewUserKey()
     resetUserKeyForm()
     userKeyModal.value = 'create'
   }
 
   function openUserKeyEditModal(item: UserKey) {
+    if (!userKeysLoaded.value) void loadUserKeys()
     editingUserKey.value = item
     userKeyForm.value = {
       name: item.name || '',
       key: '',
+      allowedPlans: [...(item.allowed_plans || [])],
+      allowedRoutes: [...(item.allowed_routes || [])],
     }
     userKeyModal.value = 'edit'
   }
@@ -112,6 +126,10 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
       {
         apply: (response) => {
           userKeys.value = Array.isArray(response.items) ? response.items : []
+          if (Array.isArray(response.available_plans)) availablePlans.value = response.available_plans
+          if (Array.isArray(response.available_routes) && response.available_routes.length) {
+            availableRoutes.value = response.available_routes
+          }
           userKeysLoaded.value = true
         },
         onError: (message) => {
@@ -125,7 +143,11 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
   async function createUserKey() {
     userKeyBusy.value = 'create'
     try {
-      const response = await userKeysApi.create(userKeyForm.value.name.trim())
+      const response = await userKeysApi.create({
+        name: userKeyForm.value.name.trim(),
+        allowed_plans: [...userKeyForm.value.allowedPlans],
+        allowed_routes: [...userKeyForm.value.allowedRoutes],
+      })
       upsertUserKey(response.item)
       revealNewUserKey(response.raw_key)
       toast.success('用户密钥已创建')
@@ -143,9 +165,20 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
     if (!item) return
     const nextName = userKeyForm.value.name.trim()
     const nextKey = userKeyForm.value.key.trim()
-    const updates: { name?: string; key?: string } = {}
+    const updates: {
+      name?: string
+      key?: string
+      allowed_plans?: string[]
+      allowed_routes?: string[]
+    } = {}
     if (nextName !== item.name) updates.name = nextName
     if (nextKey) updates.key = nextKey
+    if (!sameStringSet(userKeyForm.value.allowedPlans, item.allowed_plans || [])) {
+      updates.allowed_plans = [...userKeyForm.value.allowedPlans]
+    }
+    if (!sameStringSet(userKeyForm.value.allowedRoutes, item.allowed_routes || [])) {
+      updates.allowed_routes = [...userKeyForm.value.allowedRoutes]
+    }
     if (!Object.keys(updates).length) {
       closeUserKeyModal()
       return
@@ -155,7 +188,7 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
     try {
       const response = await userKeysApi.update(item.id, updates)
       upsertUserKey(response.item)
-      toast.success(nextKey ? '用户密钥已更新' : '用户名称已更新')
+      toast.success('用户密钥已更新')
       userKeyModal.value = ''
       resetUserKeyForm()
     } catch (error) {
@@ -211,6 +244,8 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
 
   return {
     userKeys,
+    availablePlans,
+    availableRoutes,
     userKeysLoaded,
     userKeysLoading,
     userKeyBusy,

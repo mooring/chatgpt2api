@@ -278,6 +278,7 @@ export function buildLogPreviewGalleryFile(image: LogPreviewImage | null | undef
     expires_at: null,
     expires_in_seconds: null,
     never_expire: false,
+    prompt: '',
     tags: [],
     storage: 'log',
     local: false,

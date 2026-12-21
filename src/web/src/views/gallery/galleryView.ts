@@ -24,6 +24,7 @@ export type GalleryFileCardSignatureInput = {
   selected: boolean
   previewable: boolean
   copied: boolean
+  promptCopied: boolean
   imageUrl: string
   storageLabel: string
   sizeLabel: string
@@ -87,6 +88,8 @@ export function galleryFileCardSignature(file: GalleryFile, input: GalleryFileCa
     input.selected ? 1 : 0,
     input.previewable ? 1 : 0,
     input.copied ? 1 : 0,
+    input.promptCopied ? 1 : 0,
+    boundedSignatureText(file.prompt || '', 220),
     file.expired ? 1 : 0,
     file.never_expire ? 1 : 0,
     input.neverExpireBusy ? 1 : 0,

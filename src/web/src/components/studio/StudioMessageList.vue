@@ -263,8 +263,7 @@ function referenceImagesSignature(images: StudioReferenceImage[] | undefined) {
       index,
       compactStringSignature(image.id),
       compactStringSignature(image.name),
-      compactStringSignature(image.type),
-      image.size || 0,
+      compactStringSignature(image.url),
       compactStringSignature(image.dataUrl),
     ].join('\u001e'))
     .join('\u001f')
