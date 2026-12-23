@@ -151,6 +151,10 @@ export type CallDetail = CallSummary & {
   request_text: string
   request_text_full: string
   request_text_truncated: boolean
+  raw_request: string
+  raw_response: string
+  raw_request_truncated: boolean
+  raw_response_truncated: boolean
   request_shape: Record<string, unknown>
   request_meta: Record<string, unknown>
   upstream_error: string
@@ -241,6 +245,10 @@ export type SystemLogRow = {
   requestText: string
   requestTextFull: string
   requestTextTruncated: boolean
+  rawRequest: string
+  rawResponse: string
+  rawRequestTruncated: boolean
+  rawResponseTruncated: boolean
   error: string
   rawUpstreamMessage: string
   rawUpstreamError: string
@@ -298,6 +306,18 @@ function prettyJson(value: unknown): string {
   }
 }
 
+// prettyMaybeJson formats a raw body for display when it is JSON; SSE stream
+// text and other payloads pass through unchanged.
+function prettyMaybeJson(value: string): string {
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return value
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2)
+  } catch {
+    return value
+  }
+}
+
 export function summarizeLogText(value: string, max = 220): string {
   const clean = value.replace(/\s+/g, ' ').trim()
   if (clean.length <= max) return clean
@@ -348,6 +368,10 @@ export function normalizeSystemLogRow(item: CallSummary, index: number, options:
     requestText: '',
     requestTextFull: '',
     requestTextTruncated: false,
+    rawRequest: '',
+    rawResponse: '',
+    rawRequestTruncated: false,
+    rawResponseTruncated: false,
     error,
     rawUpstreamMessage: '',
     rawUpstreamError: '',
@@ -414,6 +438,10 @@ export function normalizeSystemLogDetail(item: CallDetail, options: NormalizeSys
     requestText: cleanString(item.request_text),
     requestTextFull: cleanString(item.request_text_full) || cleanString(item.request_text),
     requestTextTruncated: item.request_text_truncated === true,
+    rawRequest: prettyMaybeJson(cleanString(item.raw_request)),
+    rawResponse: prettyMaybeJson(cleanString(item.raw_response)),
+    rawRequestTruncated: item.raw_request_truncated === true,
+    rawResponseTruncated: item.raw_response_truncated === true,
     rawUpstreamMessage: cleanString(item.upstream_text),
     rawUpstreamError: cleanString(item.upstream_error),
     urls: sourceUrls,

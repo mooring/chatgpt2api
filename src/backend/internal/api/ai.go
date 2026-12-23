@@ -103,7 +103,8 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 				Messages        []map[string]any `json:"messages"`
 				Tools           []map[string]any `json:"tools"`
 			}
-			if err := httpx.DecodeJSON(r, &body, 20<<20); err != nil {
+			rawBody, err := readRawJSON(r, &body, 20<<20)
+			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, "无效的 JSON 请求体")
 				return
 			}
@@ -145,7 +146,8 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/chat/completions", body.Model, "chat")
-			meta, status, err := d.Chat.HandleChatCompletions(r.Context(), w, body.Model, body.Messages, body.Prompt, body.Stream, webSearch, effort)
+			cw := newCaptureWriter(w)
+			meta, status, err := d.Chat.HandleChatCompletions(r.Context(), cw, body.Model, body.Messages, body.Prompt, body.Stream, webSearch, effort)
 			durMs := time.Since(start).Milliseconds()
 
 			callStatus, errCode, errMsg := "success", "", ""
@@ -155,13 +157,14 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 					callStatus = "rate_limited"
 				}
 				if !body.Stream || status >= 400 {
-					httpx.WriteError(w, status, err.Error())
+					httpx.WriteError(cw, status, err.Error())
 				}
 			}
 			d.Monitor.FinishCallWithTimings(callID, callStatus, status, meta.AccountEmail, errCode, errMsg, meta.Switched, meta.Attempts, map[string]int{"upstream_ms": int(durMs)})
 			d.CallLog.Record(calllog.RecordInput{
 				CallID: callID, Endpoint: "/v1/chat/completions", Method: http.MethodPost,
 				Model: body.Model, CallType: "chat", Status: callStatus, HTTPStatus: status,
+				RawRequest: string(rawBody), RawResponse: cw.buf.String(),
 				DurationMs: durMs, CallerName: id.Name, CallerKeyID: id.ID,
 				AccountID: meta.AccountID, AccountEmail: meta.AccountEmail,
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,
@@ -175,7 +178,8 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 		r.Post("/v1/responses", func(w http.ResponseWriter, r *http.Request) {
 			id := httpx.IdentityFromContext(r.Context())
 			var body map[string]any
-			if err := httpx.DecodeJSON(r, &body, 20<<20); err != nil {
+			rawBody, err := readRawJSON(r, &body, 20<<20)
+			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, "无效的 JSON 请求体")
 				return
 			}
@@ -188,19 +192,21 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/responses", model, "responses")
-			meta, status, err := d.Chat.HandleResponses(r.Context(), w, body)
+			cw := newCaptureWriter(w)
+			meta, status, err := d.Chat.HandleResponses(r.Context(), cw, body)
 			durMs := time.Since(start).Milliseconds()
 			callStatus, errMsg := "success", ""
 			if err != nil {
 				callStatus, errMsg = "failed", err.Error()
 				if !stream || status >= 400 {
-					httpx.WriteError(w, status, err.Error())
+					httpx.WriteError(cw, status, err.Error())
 				}
 			}
 			d.Monitor.FinishCallWithTimings(callID, callStatus, status, meta.AccountEmail, "", errMsg, meta.Switched, meta.Attempts, map[string]int{"upstream_ms": int(durMs)})
 			d.CallLog.Record(calllog.RecordInput{
 				CallID: callID, Endpoint: "/v1/responses", Method: http.MethodPost,
 				Model: model, CallType: "responses", Status: callStatus, HTTPStatus: status,
+				RawRequest: string(rawBody), RawResponse: cw.buf.String(),
 				DurationMs: durMs, CallerName: id.Name, CallerKeyID: id.ID,
 				AccountID: meta.AccountID, AccountEmail: meta.AccountEmail,
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,
@@ -214,7 +220,8 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 		r.Post("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 			id := httpx.IdentityFromContext(r.Context())
 			var body map[string]any
-			if err := httpx.DecodeJSON(r, &body, 20<<20); err != nil {
+			rawBody, err := readRawJSON(r, &body, 20<<20)
+			if err != nil {
 				httpx.WriteError(w, http.StatusBadRequest, "无效的 JSON 请求体")
 				return
 			}
@@ -227,19 +234,21 @@ func mountAIRoutes(r chi.Router, d Dependencies) {
 			callID := "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			start := time.Now()
 			d.Monitor.StartCall(callID, "/v1/messages", model, "messages")
-			meta, status, err := d.Chat.HandleAnthropicMessages(r.Context(), w, body)
+			cw := newCaptureWriter(w)
+			meta, status, err := d.Chat.HandleAnthropicMessages(r.Context(), cw, body)
 			durMs := time.Since(start).Milliseconds()
 			callStatus, errMsg := "success", ""
 			if err != nil {
 				callStatus, errMsg = "failed", err.Error()
 				if !stream || status >= 400 {
-					httpx.WriteError(w, status, err.Error())
+					httpx.WriteError(cw, status, err.Error())
 				}
 			}
 			d.Monitor.FinishCallWithTimings(callID, callStatus, status, meta.AccountEmail, "", errMsg, meta.Switched, meta.Attempts, map[string]int{"upstream_ms": int(durMs)})
 			d.CallLog.Record(calllog.RecordInput{
 				CallID: callID, Endpoint: "/v1/messages", Method: http.MethodPost,
 				Model: model, CallType: "messages", Status: callStatus, HTTPStatus: status,
+				RawRequest: string(rawBody), RawResponse: cw.buf.String(),
 				DurationMs: durMs, CallerName: id.Name, CallerKeyID: id.ID,
 				AccountID: meta.AccountID, AccountEmail: meta.AccountEmail,
 				AccountSwitched: meta.Switched, AttemptCount: meta.Attempts,

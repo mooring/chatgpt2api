@@ -46,10 +46,15 @@ type RecordInput struct {
 	ErrorMessage     string
 	RequestSummary   string
 	ResponseSummary  string
-	ConversationID   string
-	ImageURLs        []string
-	Attempts         any
-	TimingsMs        map[string]int
+	// RawRequest/RawResponse hold the original chat request body and the
+	// exact response bytes returned to the caller (SSE text for streams),
+	// each capped at MaxRawBytes.
+	RawRequest     string
+	RawResponse    string
+	ConversationID string
+	ImageURLs      []string
+	Attempts       any
+	TimingsMs      map[string]int
 }
 
 func (s *Service) Record(in RecordInput) string {
@@ -64,11 +69,17 @@ func (s *Service) Record(in RecordInput) string {
 	}
 	timings["total_ms"] = int(in.DurationMs)
 
+	rawReq, rawReqTrunc := capRaw(in.RawRequest)
+	rawResp, rawRespTrunc := capRaw(in.RawResponse)
 	detail := map[string]any{
-		"conversation_id": in.ConversationID,
-		"image_urls":      in.ImageURLs,
-		"attempts":        in.Attempts,
-		"timings_ms":      timings,
+		"conversation_id":        in.ConversationID,
+		"image_urls":             in.ImageURLs,
+		"attempts":               in.Attempts,
+		"timings_ms":             timings,
+		"raw_request":            rawReq,
+		"raw_response":           rawResp,
+		"raw_request_truncated":  rawReqTrunc,
+		"raw_response_truncated": rawRespTrunc,
 	}
 	detailRaw, _ := json.Marshal(detail)
 	attempts := in.AttemptCount
@@ -103,6 +114,16 @@ func (s *Service) Record(in RecordInput) string {
 	}
 	_ = s.db.Create(&rec).Error
 	return id
+}
+
+// MaxRawBytes caps stored raw chat request/response bodies.
+const MaxRawBytes = 1 << 20
+
+func capRaw(s string) (string, bool) {
+	if len(s) <= MaxRawBytes {
+		return s, false
+	}
+	return strings.ToValidUTF8(s[:MaxRawBytes], ""), true
 }
 
 // truncate limits s to max runes so multibyte text is never cut mid-rune.
@@ -563,6 +584,12 @@ func (s *Service) GetDetail(callID string) (map[string]any, error) {
 		})
 	}
 
+	rawReq, _ := detail["raw_request"].(string)
+	rawResp, _ := detail["raw_response"].(string)
+	out["raw_request"] = rawReq
+	out["raw_response"] = rawResp
+	out["raw_request_truncated"] = detail["raw_request_truncated"] == true
+	out["raw_response_truncated"] = detail["raw_response_truncated"] == true
 	out["request_text"] = r.RequestSummary
 	out["request_text_full"] = r.RequestSummary
 	out["request_text_truncated"] = false

@@ -52,6 +52,18 @@
         :content="log.requestTextFull || log.requestText"
         @copy="emit('copy', $event)"
       />
+      <DetailTextBlock
+        :title="log.rawRequestTruncated ? '原始请求（已截断）' : '原始请求'"
+        :content="log.rawRequest"
+        max-height="24rem"
+        @copy="emit('copy', $event)"
+      />
+      <DetailTextBlock
+        :title="log.rawResponseTruncated ? '原始返回（已截断）' : '原始返回'"
+        :content="log.rawResponse"
+        max-height="24rem"
+        @copy="emit('copy', $event)"
+      />
       <DetailTextBlock title="对外错误" :content="log.error" tone="danger" @copy="emit('copy', $event)" />
       <DetailTextBlock title="上游错误" :content="log.rawUpstreamError" tone="danger" @copy="emit('copy', $event)" />
       <DetailTextBlock title="上游文本" :content="log.rawUpstreamMessage" tone="warning" @copy="emit('copy', $event)" />
